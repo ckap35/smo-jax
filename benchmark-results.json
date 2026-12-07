@@ -1,0 +1,131 @@
+{
+  "workload": "JIT-compiled fixed-step joint SMO kernel; line-space target, printed-pattern objective, simultaneous Adam updates",
+  "settings": {
+    "sizes": [
+      32,
+      64,
+      128
+    ],
+    "steps": 50,
+    "repeats": 3,
+    "pixel_pitch_nm": 10.0,
+    "wavelength_nm": 193.0,
+    "numerical_aperture": 1.35
+  },
+  "backends": {
+    "cpu": {
+      "backend": "cpu",
+      "device": [
+        "cpu:0"
+      ],
+      "python": "3.14.4",
+      "jax": "0.12.1",
+      "numpy": "2.5.5",
+      "processor": "Intel(R) Core(TM) Ultra 9 285H",
+      "device_kind": [
+        "cpu"
+      ],
+      "runs": [
+        {
+          "grid": [
+            32,
+            32
+          ],
+          "source_count": 21,
+          "steps": 50,
+          "compile_seconds": 0.21248114700028964,
+          "warmup_seconds": 0.01665446900005918,
+          "steady_median_seconds": 0.011796685000263096,
+          "steady_min_seconds": 0.01168771800075774,
+          "steady_max_seconds": 0.012380766000205767,
+          "final_loss": 0.05503392964601517
+        },
+        {
+          "grid": [
+            64,
+            64
+          ],
+          "source_count": 69,
+          "steps": 50,
+          "compile_seconds": 0.2496366579998721,
+          "warmup_seconds": 0.1475282920000609,
+          "steady_median_seconds": 0.11810457100000349,
+          "steady_min_seconds": 0.11139918899971235,
+          "steady_max_seconds": 0.1519761939998716,
+          "final_loss": 0.06255161017179489
+        },
+        {
+          "grid": [
+            128,
+            128
+          ],
+          "source_count": 249,
+          "steps": 50,
+          "compile_seconds": 0.2396478559994648,
+          "warmup_seconds": 1.838478016999943,
+          "steady_median_seconds": 2.0269706739991307,
+          "steady_min_seconds": 1.9865606179992028,
+          "steady_max_seconds": 2.0693245060001573,
+          "final_loss": 0.07161170244216919
+        }
+      ]
+    },
+    "gpu": {
+      "backend": "gpu",
+      "device": [
+        "cuda:0"
+      ],
+      "python": "3.14.4",
+      "jax": "0.12.1",
+      "numpy": "2.5.5",
+      "processor": "Intel(R) Core(TM) Ultra 9 285H",
+      "device_kind": [
+        "NVIDIA GeForce RTX 5070 Laptop GPU"
+      ],
+      "runs": [
+        {
+          "grid": [
+            32,
+            32
+          ],
+          "source_count": 21,
+          "steps": 50,
+          "compile_seconds": 0.5115438820002964,
+          "warmup_seconds": 0.03136308800003462,
+          "steady_median_seconds": 0.006366465000610333,
+          "steady_min_seconds": 0.005947352000475803,
+          "steady_max_seconds": 0.008280319999357744,
+          "final_loss": 0.055034004151821136
+        },
+        {
+          "grid": [
+            64,
+            64
+          ],
+          "source_count": 69,
+          "steps": 50,
+          "compile_seconds": 0.39609992999976384,
+          "warmup_seconds": 0.016261093000139226,
+          "steady_median_seconds": 0.011357708999639726,
+          "steady_min_seconds": 0.009556470000461559,
+          "steady_max_seconds": 0.011666307999803394,
+          "final_loss": 0.06255161762237549
+        },
+        {
+          "grid": [
+            128,
+            128
+          ],
+          "source_count": 249,
+          "steps": 50,
+          "compile_seconds": 0.3751289680003538,
+          "warmup_seconds": 0.17366153600050893,
+          "steady_median_seconds": 0.16412432400011312,
+          "steady_min_seconds": 0.1634086229996683,
+          "steady_max_seconds": 0.16421100499974273,
+          "final_loss": 0.07161179929971695
+        }
+      ]
+    }
+  }
+}
