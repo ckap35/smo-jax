@@ -349,6 +349,13 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 *Optica* 12, 924-934 (2025),
 <https://doi.org/10.1364/OPTICA.565511>.
 
+## Documents
+
+- [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
+  (PDF, 62 pages): design notes for an OPC engine built on this work,
+  covering the layout database, spatial indexing, mask discretization on
+  meshes, and model apply.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
