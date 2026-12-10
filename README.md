@@ -352,11 +352,12 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 73 pages): design notes for an OPC engine built on this work,
+  (PDF, 87 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index, context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
-  and model apply from the thin mask to a rigorous thick-mask (BEM)
-  solver with a dipole accelerator.
+  model apply from the thin mask to a rigorous thick-mask (BEM) solver
+  with a dipole accelerator, and fast multipole BEM for 3D
+  electromagnetics.
 
 ## License
 
