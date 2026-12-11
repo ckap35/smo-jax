@@ -352,7 +352,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 118 pages): design notes for an OPC engine built on this work,
+  (PDF, 119 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index, context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
   model apply from the thin mask to a rigorous thick-mask (BEM) solver
@@ -361,7 +361,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
   mask, a timed 3D fast multipole BEM test (speed, parallel scaling,
   accuracy against dense BEM), which runs used iterative or direct
   solves, a note that no OPC loop has been run yet, rigorous aerial
-  images of the ICCAD 2013 clips, and fast multipole
+  images of the ICCAD 2013 clips with the Abbe source model, and fast multipole
   BEM for 3D
   electromagnetics.
 
