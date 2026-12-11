@@ -352,7 +352,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 123 pages): design notes for an OPC engine built on this work,
+  (PDF, 124 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index, context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
   model apply from the thin mask to a rigorous thick-mask (BEM) solver
