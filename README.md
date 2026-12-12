@@ -367,6 +367,10 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
   BEM for 3D
   electromagnetics.
 
+## OPC engine (work in progress)
+
+`engine/` holds the BBO OPC engine, starting with the quadkey-indexed layout database and its GDS viewer dashboard. See [engine/README.md](engine/README.md); it can run in [GitHub Codespaces](https://github.com/codespaces/new?hide_repo_select=true&ref=ehsan_branch&repo=1486497905&devcontainer_path=.devcontainer%2Fbbo-dashboard%2Fdevcontainer.json).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

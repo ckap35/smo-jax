@@ -1,0 +1,9 @@
+{
+  "name": "BBO layout dashboard",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "hostRequirements": { "cpus": 4, "memory": "16gb" },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build && pip install ./engine",
+  "postAttachCommand": { "dashboard": "bbo-dashboard --demo --no-browser --host 0.0.0.0" },
+  "forwardPorts": [8765],
+  "portsAttributes": { "8765": { "label": "BBO dashboard", "onAutoForward": "openBrowser" } }
+}

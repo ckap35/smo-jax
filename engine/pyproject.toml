@@ -1,0 +1,19 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "bbo-layout"
+version = "0.1.0"
+description = "BBO OPC engine: quadkey-indexed layout database and GDS viewer dashboard"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[project.scripts]
+bbo-dashboard = "bbo.dashboard:main"
+
+[tool.scikit-build]
+wheel.packages = ["python/bbo"]
+cmake.build-type = "Release"
+build.targets = ["_core"]
+install.components = ["python"]

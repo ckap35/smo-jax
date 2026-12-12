@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BBO layout dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --mint:#2bb58f; --mint-l:#e7f7f1; --mint-m:#bfe9da; --deep:#0f5c4f; --ink:#17302b; --grey:#5d726d; --map:#0e1a18; --coral:#f28f6b; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: var(--ink); }
+  body { display:flex; flex-direction:column; }
+  header { background: var(--deep); color:#fff; padding:8px 14px; display:flex; align-items:center; gap:14px; }
+  header h1 { font-size:15px; margin:0; font-weight:650; letter-spacing:.2px; }
+  header .sub { color: var(--mint-m); font-size:12px; }
+  header select, header input, header button { font: inherit; border-radius:6px; border:1px solid #3d8b7c; background:#13705f; color:#fff; padding:4px 8px; }
+  header input { width: 300px; background:#0c4a40; }
+  header button { cursor:pointer; background: var(--mint); border-color: var(--mint); }
+  header .grow { flex:1; }
+  main { flex:1; display:flex; min-height:0; }
+  aside { width: 300px; background: var(--mint-l); border-right: 1px solid var(--mint-m); overflow:auto; padding: 10px 12px; }
+  .card { background:#fff; border:1px solid var(--mint-m); border-top:3px solid var(--mint); border-radius:8px; padding:8px 10px; margin-bottom:10px; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.6px; color: var(--deep); margin:0 0 6px; }
+  .kv { display:grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
+  .kv div:nth-child(odd) { color: var(--grey); }
+  .kv div:nth-child(even) { text-align:right; font-variant-numeric: tabular-nums; font-weight:550; }
+  .big { font-size:22px; font-weight:700; color: var(--deep); font-variant-numeric: tabular-nums; }
+  .small { color: var(--grey); font-size:11.5px; }
+  .layer { display:flex; align-items:center; gap:8px; padding:2px 0; cursor:pointer; }
+  .sw { width:14px; height:14px; border-radius:3px; border:1px solid #0003; }
+  .mode { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px; font-weight:650; }
+  .mode.pyramid { background:#fff1c9; color:#7a5a00; } .mode.polygons { background: var(--mint-m); color: var(--deep); }
+  .mode.mixed { background:#e9e3ff; color:#4b3a9c; }
+  #mapwrap { flex:1; position:relative; background: var(--map); overflow:hidden; }
+  canvas { display:block; width:100%; height:100%; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  .hud { position:absolute; background:rgba(14,26,24,.82); color:#dff5ee; border:1px solid #2a4a43; border-radius:6px; padding:5px 8px; font-size:12px; font-variant-numeric: tabular-nums; pointer-events:none; }
+  #coords { left:10px; bottom:10px; } #scale { right:10px; bottom:10px; }
+  #toolbar { position:absolute; right:10px; top:10px; display:flex; flex-direction:column; gap:6px; }
+  #toolbar button { width:34px; height:34px; border-radius:6px; border:1px solid #2a4a43; background:rgba(14,26,24,.85); color:#dff5ee; font-size:16px; cursor:pointer; }
+  #toolbar button.on { background: var(--mint); color:#fff; }
+  #err { position:absolute; left:50%; top:12px; transform:translateX(-50%); background:#ffe3da; color:#7a2510; padding:6px 10px; border-radius:6px; display:none; }
+  label.chk { display:flex; align-items:center; gap:6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BBO layout dashboard</h1><span class="sub">quadkey-indexed GDS viewer</span>
+  <span class="grow"></span>
+  <select id="layoutSel" title="Opened layouts"></select>
+  <input id="openPath" placeholder="/path/to/chip.gds on the server machine">
+  <button id="openBtn">Open GDS</button>
+</header>
+<main>
+  <aside>
+    <div class="card">
+      <h2>This view</h2>
+      <div class="big" id="vPolys">0</div>
+      <div class="small" id="vPolysSub">polygon reads for the tiles on screen</div>
+      <div class="kv" style="margin-top:6px">
+        <div>Tile source</div><div id="vMode">-</div>
+        <div>Tile zoom</div><div id="vZoom">-</div>
+        <div>Tiles on screen</div><div id="vTiles">-</div>
+        <div>Render, mean / max</div><div id="vMs">-</div>
+        <div>View size</div><div id="vSize">-</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Layers</h2>
+      <div id="layers"></div>
+    </div>
+    <div class="card">
+      <h2>Window query</h2>
+      <div class="small">Shift + drag on the map selects a window. The quadkey index returns every polygon in it (outlines drawn up to 20,000). Esc clears.</div>
+      <div class="kv" style="margin-top:6px" id="qBox">
+        <div>Polygons</div><div id="qN">-</div>
+        <div>Keys scanned</div><div id="qC">-</div>
+        <div>Query time</div><div id="qMs">-</div>
+        <div>Window</div><div id="qW">-</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Database</h2>
+      <div class="kv" id="dbInfo"></div>
+    </div>
+    <div class="card">
+      <h2>Overlay</h2>
+      <label class="chk"><input type="checkbox" id="gridChk"> quadkey tile grid with keys</label>
+      <div class="small" style="margin-top:6px">Zoomed out, tiles come from the density pyramid and no polygon is read. Past the switch zoom, each tile asks the quadkey index for only the polygons inside it.</div>
+    </div>
+  </aside>
+  <div id="mapwrap">
+    <canvas id="map"></canvas>
+    <div id="toolbar">
+      <button id="zin" title="Zoom in (+)">+</button>
+      <button id="zout" title="Zoom out (-)">−</button>
+      <button id="fit" title="Fit chip (F)">⤢</button>
+      <button id="gridBtn" title="Quadkey grid (G)">#</button>
+    </div>
+    <div class="hud" id="coords">x – µm, y – µm</div>
+    <div class="hud" id="scale"></div>
+    <div id="err"></div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+let info = null, dbId = 0, S = 1, X0 = 0, Y0 = 0, UM = 1e-3;   // UM: micron per db unit
+let cx = 0, cy = 0, res = 1;                                    // view centre (db units) and db units per CSS pixel
+let W = 0, H = 0, dpr = 1, dirty = true;
+let layerOn = [], showGrid = false, query = null, selBox = null;
+const tiles = new Map();      // key -> {img, st, state, ctrl}
+let inflight = 0; const MAXINFLIGHT = 10;
+
+const fmt = (n) => n.toLocaleString("en-US");
+function fmtLen(um) {
+  const a = Math.abs(um);
+  if (a >= 1000) return (um / 1000).toFixed(a >= 1e4 ? 1 : 2) + " mm";
+  if (a >= 1) return um.toFixed(a >= 100 ? 0 : a >= 10 ? 1 : 2) + " µm";
+  return (um * 1000).toFixed(a >= 0.01 ? 0 : 1) + " nm";
+}
+function showErr(m) { const e = $("err"); e.textContent = m; e.style.display = m ? "block" : "none"; }
+function quadkey(z, x, y) { let s = ""; for (let i = z - 1; i >= 0; i--) s += (((y >> i) & 1) << 1 | ((x >> i) & 1)); return s; }
+function layersKey() { return layerOn.map((on, i) => on ? i : -1).filter(i => i >= 0).join(","); }
+
+async function api(path) {
+  const r = await fetch(path);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function loadLayouts(selectId) {
+  const list = await api("/api/layouts");
+  const sel = $("layoutSel"); sel.innerHTML = "";
+  list.forEach(L => { const o = document.createElement("option"); o.value = L.id; o.textContent = `${L.name} (${fmt(L.n_poly)} polygons)`; sel.appendChild(o); });
+  if (!list.length) { showErr("No layout opened. Type a GDS path above and press Open GDS."); return; }
+  sel.value = selectId ?? list[0].id;
+  await selectLayout(+sel.value);
+}
+
+async function selectLayout(id) {
+  dbId = id; info = await api(`/api/info?db=${id}`);
+  S = Math.pow(2, info.log2s); X0 = info.x0; Y0 = info.y0; UM = info.dbu_m * 1e6;
+  layerOn = info.layers.map(() => true);
+  tiles.forEach(t => t.ctrl && t.ctrl.abort()); tiles.clear(); query = null;
+  const lw = $("layers"); lw.innerHTML = "";
+  info.layers.forEach(([l, d], i) => {
+    const row = document.createElement("label"); row.className = "layer";
+    row.innerHTML = `<input type="checkbox" checked><span class="sw" style="background:${info.colors[i]}"></span><span>layer ${l}/${d}</span>`;
+    row.querySelector("input").onchange = (e) => { layerOn[i] = e.target.checked; dirty = true; };
+    lw.appendChild(row);
+  });
+  const [bx0, by0, bx1, by1] = info.bbox, bs = info.build_stats;
+  const leafUm = Math.pow(2, info.log2s - info.leaf_level) * UM;
+  const rows = [
+    ["File", info.name], ["Polygons", fmt(info.n_poly)], ["Vertices", fmt(info.n_vert)], ["Layers", info.layers.length],
+    ["Chip", `${fmtLen((bx1 - bx0) * UM)} × ${fmtLen((by1 - by0) * UM)}`],
+    ["Index levels", `0 – ${info.leaf_level} (leaf ${fmtLen(leafUm)})`],
+    ["Pyramid", `${Math.pow(2, info.pyr_level)}² cells, tile zoom ≤ ${info.pyramid_switch_zoom}`],
+    [".bbo file", (info.file_size / 1e6).toFixed(1) + " MB"], ["Open (mmap)", info.open_ms.toFixed(2) + " ms"],
+  ];
+  if (bs) rows.push(["Build total", bs.total_s.toFixed(2) + " s"], ["  parse + flatten", (bs.t_parse + bs.t_flatten).toFixed(2) + " s"],
+                    ["  index (keys + sort)", bs.t_index.toFixed(2) + " s"], ["  pyramid", bs.t_pyramid.toFixed(2) + " s"], ["  write", bs.t_write.toFixed(2) + " s"]);
+  else rows.push(["Build", "cached .bbo reused"]);
+  $("dbInfo").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  fit(); showErr("");
+}
+
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  const r = canvas.parentElement.getBoundingClientRect();
+  W = r.width; H = r.height; canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr); dirty = true;
+}
+function fit() {
+  if (!info) return;
+  const [bx0, by0, bx1, by1] = info.bbox;
+  cx = (bx0 + bx1) / 2; cy = (by0 + by1) / 2;
+  res = Math.max((bx1 - bx0) / (W * 0.92), (by1 - by0) / (H * 0.92), 1e-3); dirty = true;
+}
+const toWorld = (sx, sy) => [cx + (sx - W / 2) * res, cy - (sy - H / 2) * res];
+const toScreen = (wx, wy) => [W / 2 + (wx - cx) / res, H / 2 - (wy - cy) / res];
+function zoomAt(sx, sy, f) {
+  const [wx, wy] = toWorld(sx, sy);
+  res = Math.min(Math.max(res * f, S / 256 / Math.pow(2, info.log2s + 2)), S / 64);
+  cx = wx - (sx - W / 2) * res; cy = wy + (sy - H / 2) * res; dirty = true;
+}
+function tileZoom() {
+  const zmax = info.log2s + 2;
+  return Math.max(0, Math.min(zmax, Math.ceil(Math.log2(S * dpr / (256 * res)) - 0.15)));
+}
+
+function requestTile(z, x, y, lk) {
+  const key = `${z}/${x}/${y}/${lk}`;
+  let t = tiles.get(key);
+  if (t) return t;
+  if (inflight >= MAXINFLIGHT) return null;
+  t = { state: "loading", ctrl: new AbortController(), z, x, y, lk, used: performance.now() };
+  tiles.set(key, t); inflight++;
+  fetch(`/tile/${dbId}/${z}/${x}/${y}.png?layers=${lk}`, { signal: t.ctrl.signal })
+    .then(async r => {
+      if (!r.ok) throw new Error("tile " + r.status);
+      t.st = { mode: r.headers.get("X-BBO-Mode"), polys: +r.headers.get("X-BBO-Polys"), ms: +r.headers.get("X-BBO-Render-Ms"), cached: r.headers.get("X-BBO-Cached") === "1" };
+      t.img = await createImageBitmap(await r.blob()); t.state = "ok";
+    })
+    .catch(e => { if (e.name !== "AbortError") { t.state = "err"; showErr(String(e)); } else tiles.delete(key); })
+    .finally(() => { inflight--; dirty = true; });
+  return t;
+}
+
+function visibleRange(z) {
+  const T = S / Math.pow(2, z), n = Math.pow(2, z);
+  const [ax, ay] = toWorld(0, H), [bx, by] = toWorld(W, 0);
+  return { T, x0: Math.max(0, Math.floor((ax - X0) / T)), x1: Math.min(n - 1, Math.floor((bx - X0) / T)),
+           y0: Math.max(0, Math.floor((ay - Y0) / T)), y1: Math.min(n - 1, Math.floor((by - Y0) / T)) };
+}
+
+function drawTileImg(img, sxs, sys_, sw, sh, wx, wy, T) {
+  const [px, py] = toScreen(wx, wy + T), s = T / res;
+  ctx.drawImage(img, sxs, sys_, sw, sh, px * dpr, py * dpr, Math.ceil(s * dpr) + 0.5, Math.ceil(s * dpr) + 0.5);
+}
+
+function draw() {
+  dirty = false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#0e1a18"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!info) return;
+  const z = tileZoom(), lk = layersKey(), R = visibleRange(z);
+  // tiles in view, centre first
+  const want = [];
+  for (let y = R.y0; y <= R.y1; y++) for (let x = R.x0; x <= R.x1; x++) want.push([x, y]);
+  const mx = (R.x0 + R.x1) / 2, my = (R.y0 + R.y1) / 2;
+  want.sort((a, b) => Math.hypot(a[0] - mx, a[1] - my) - Math.hypot(b[0] - mx, b[1] - my));
+  const wantKeys = new Set(want.map(([x, y]) => `${z}/${x}/${y}/${lk}`));
+  // cancel loads no longer in view
+  tiles.forEach((t, k) => { if (t.state === "loading" && !wantKeys.has(k)) { t.ctrl.abort(); } });
+  let polys = 0, ready = 0, modes = new Set(), msSum = 0, msMax = 0;
+  ctx.imageSmoothingEnabled = true;
+  for (const [x, y] of want) {
+    const t = requestTile(z, x, y, lk);
+    const wx = X0 + x * R.T, wy = Y0 + y * R.T;
+    if (t && t.state === "ok") {
+      t.used = performance.now();
+      drawTileImg(t.img, 0, 0, 256, 256, wx, wy, R.T);
+      polys += t.st.polys; ready++; modes.add(t.st.mode); msSum += t.st.ms; msMax = Math.max(msMax, t.st.ms);
+      continue;
+    }
+    // fallback: a loaded ancestor, scaled up
+    for (let k = 1; k <= 8 && k <= z; k++) {
+      const a = tiles.get(`${z - k}/${x >> k}/${y >> k}/${lk}`);
+      if (a && a.state === "ok") {
+        const n = 1 << k, ss = 256 / n, fx = x - ((x >> k) << k), fy = y - ((y >> k) << k);
+        ctx.imageSmoothingEnabled = false;
+        drawTileImg(a.img, fx * ss, (n - 1 - fy) * ss, ss, ss, wx, wy, R.T);
+        ctx.imageSmoothingEnabled = true;
+        break;
+      }
+    }
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // chip outline
+  const [bx0, by0, bx1, by1] = info.bbox;
+  const [o0x, o0y] = toScreen(bx0, by1), [o1x, o1y] = toScreen(bx1, by0);
+  ctx.strokeStyle = "#2bb58f88"; ctx.lineWidth = 1; ctx.strokeRect(o0x, o0y, o1x - o0x, o1y - o0y);
+  if (showGrid) drawGrid(z, R);
+  if (query) drawQuery();
+  if (selBox) { ctx.strokeStyle = "#ffffff"; ctx.setLineDash([5, 4]); ctx.strokeRect(selBox[0], selBox[1], selBox[2] - selBox[0], selBox[3] - selBox[1]); ctx.setLineDash([]); }
+  drawScale();
+  // stats
+  $("vPolys").textContent = fmt(polys);
+  $("vPolysSub").textContent = `polygon reads for the ${ready} tiles on screen (a polygon crossing tiles is read once per tile). The chip holds ${fmt(info.n_poly)}; this view read ${(100 * polys / info.n_poly).toFixed(polys / info.n_poly < 0.001 ? 4 : 2)}% of that.`;
+  const m = modes.size > 1 ? "mixed" : (modes.values().next().value || "-");
+  $("vMode").innerHTML = m === "-" ? "-" : `<span class="mode ${m}">${m === "pyramid" ? "density pyramid (LOD)" : m === "polygons" ? "polygons via index" : "mixed"}</span>`;
+  $("vZoom").textContent = `${z}  (switch at ${info.pyramid_switch_zoom})`;
+  $("vTiles").textContent = `${ready} / ${want.length}`;
+  $("vMs").textContent = ready ? `${(msSum / ready).toFixed(2)} / ${msMax.toFixed(2)} ms` : "-";
+  $("vSize").textContent = `${fmtLen(W * res * UM)} × ${fmtLen(H * res * UM)}`;
+  // drop least recently used tiles
+  if (tiles.size > 1500) {
+    const arr = [...tiles.entries()].filter(([, t]) => t.state !== "loading").sort((a, b) => a[1].used - b[1].used);
+    for (let i = 0; i < arr.length - 1000; i++) tiles.delete(arr[i][0]);
+  }
+  if (inflight > 0 || want.some(([x, y]) => !tiles.has(`${z}/${x}/${y}/${lk}`))) dirty = true;
+}
+
+function drawGrid(z, R) {
+  ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 1;
+  ctx.font = "11px ui-monospace, Menlo, monospace";
+  const s = R.T / res;
+  for (let y = R.y0; y <= R.y1; y++) for (let x = R.x0; x <= R.x1; x++) {
+    const [px, py] = toScreen(X0 + x * R.T, Y0 + (y + 1) * R.T);
+    ctx.strokeRect(px, py, s, s);
+    if (s > 70) {
+      const qk = quadkey(z, x, y) || "(root)";
+      const t = qk.length > 14 ? "…" + qk.slice(-13) : qk;
+      ctx.fillText(t, px + 4, py + 14);
+    }
+  }
+}
+
+function drawQuery() {
+  const { offsets, xy, layer } = query;
+  ctx.lineWidth = 1.2; ctx.strokeStyle = "#ffffff";
+  ctx.beginPath();
+  for (let k = 0; k + 1 < offsets.length; k++) {
+    const a = offsets[k], b = offsets[k + 1];
+    for (let i = a; i < b; i++) {
+      const [px, py] = toScreen(xy[2 * i], xy[2 * i + 1]);
+      if (i === a) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+  ctx.stroke();
+  const [ax, ay] = toScreen(query.win[0], query.win[3]), [bx, by] = toScreen(query.win[2], query.win[1]);
+  ctx.strokeStyle = "#f2c14e"; ctx.setLineDash([6, 4]); ctx.strokeRect(ax, ay, bx - ax, by - ay); ctx.setLineDash([]);
+}
+
+function drawScale() {
+  const target = 120 * res * UM; const p = Math.pow(10, Math.floor(Math.log10(target)));
+  const nice = [1, 2, 5, 10].map(k => k * p).filter(v => v <= target).pop() || p;
+  const px = nice / UM / res;
+  $("scale").innerHTML = `<div style="width:${px}px;height:6px;border:2px solid #dff5ee;border-top:none;margin:2px 0 3px"></div>${fmtLen(nice)}`;
+}
+
+function frame() { if (dirty) draw(); requestAnimationFrame(frame); }
+
+// ---- interaction
+let drag = null;
+canvas.addEventListener("mousedown", (e) => {
+  if (e.shiftKey) { selBox = [e.offsetX, e.offsetY, e.offsetX, e.offsetY]; drag = { sel: true }; }
+  else { drag = { x: e.clientX, y: e.clientY, cx, cy }; canvas.classList.add("drag"); }
+});
+window.addEventListener("mousemove", (e) => {
+  const r = canvas.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (info && sx >= 0 && sy >= 0 && sx < W && sy < H) {
+    const [wx, wy] = toWorld(sx, sy);
+    const sh = info.log2s - info.leaf_level;
+    const lx = Math.floor((wx - X0) / Math.pow(2, sh)), ly = Math.floor((wy - Y0) / Math.pow(2, sh));
+    const inside = lx >= 0 && ly >= 0 && lx < (1 << info.leaf_level) && ly < (1 << info.leaf_level);
+    $("coords").textContent = `x ${(wx * UM).toFixed(3)} µm, y ${(wy * UM).toFixed(3)} µm` + (inside ? `  ·  leaf quadkey ${quadkey(info.leaf_level, lx, ly) || "(root)"}` : "");
+  }
+  if (!drag) return;
+  if (drag.sel) { selBox[2] = sx; selBox[3] = sy; dirty = true; return; }
+  cx = drag.cx - (e.clientX - drag.x) * res; cy = drag.cy + (e.clientY - drag.y) * res; dirty = true;
+});
+window.addEventListener("mouseup", async () => {
+  if (drag && drag.sel && selBox) {
+    const [ax, ay] = toWorld(Math.min(selBox[0], selBox[2]), Math.max(selBox[1], selBox[3]));
+    const [bx, by] = toWorld(Math.max(selBox[0], selBox[2]), Math.min(selBox[1], selBox[3]));
+    selBox = null;
+    const win = [Math.floor(ax), Math.floor(ay), Math.ceil(bx), Math.ceil(by)];
+    try {
+      const j = await api(`/api/query?db=${dbId}&x0=${win[0]}&y0=${win[1]}&x1=${win[2]}&y1=${win[3]}&layers=${layersKey()}&limit=20000`);
+      j.win = win; query = j;
+      $("qN").textContent = fmt(j.total) + (j.returned < j.total ? ` (${fmt(j.returned)} drawn)` : "");
+      $("qC").textContent = fmt(j.candidates);
+      $("qMs").textContent = j.ms.toFixed(3) + " ms";
+      $("qW").textContent = `${fmtLen((win[2] - win[0]) * UM)} × ${fmtLen((win[3] - win[1]) * UM)}`;
+    } catch (err) { showErr(String(err)); }
+    dirty = true;
+  }
+  drag = null; canvas.classList.remove("drag");
+});
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); if (info) zoomAt(e.offsetX, e.offsetY, Math.pow(2, e.deltaY * (e.deltaMode ? 0.05 : 0.002))); }, { passive: false });
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  const step = 80 * res;
+  if (e.key === "+" || e.key === "=") zoomAt(W / 2, H / 2, 0.5);
+  else if (e.key === "-") zoomAt(W / 2, H / 2, 2);
+  else if (e.key === "f" || e.key === "F") fit();
+  else if (e.key === "g" || e.key === "G") toggleGrid();
+  else if (e.key === "Escape") { query = null; ["qN", "qC", "qMs", "qW"].forEach(i => $(i).textContent = "-"); }
+  else if (e.key === "ArrowLeft") cx -= step; else if (e.key === "ArrowRight") cx += step;
+  else if (e.key === "ArrowUp") cy += step; else if (e.key === "ArrowDown") cy -= step;
+  else return;
+  dirty = true;
+});
+function toggleGrid() { showGrid = !showGrid; $("gridChk").checked = showGrid; $("gridBtn").classList.toggle("on", showGrid); dirty = true; }
+$("gridChk").onchange = (e) => { showGrid = e.target.checked; $("gridBtn").classList.toggle("on", showGrid); dirty = true; };
+$("gridBtn").onclick = toggleGrid;
+$("zin").onclick = () => zoomAt(W / 2, H / 2, 0.5);
+$("zout").onclick = () => zoomAt(W / 2, H / 2, 2);
+$("fit").onclick = fit;
+$("layoutSel").onchange = (e) => selectLayout(+e.target.value).catch(err => showErr(String(err)));
+$("openBtn").onclick = async () => {
+  const p = $("openPath").value.trim(); if (!p) return;
+  $("openBtn").textContent = "Building index…"; $("openBtn").disabled = true;
+  try { const j = await api(`/api/open?path=${encodeURIComponent(p)}`); await loadLayouts(j.id); }
+  catch (err) { showErr(String(err)); }
+  finally { $("openBtn").textContent = "Open GDS"; $("openBtn").disabled = false; }
+};
+window.addEventListener("resize", resize);
+resize(); requestAnimationFrame(frame);
+loadLayouts().catch(err => showErr(String(err)));
+</script>
+</body>
+</html>
