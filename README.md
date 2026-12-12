@@ -352,7 +352,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 131 pages): design notes for an OPC engine built on this work,
+  (PDF, 132 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index (with the first
   GDS viewer, v0.1), context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
