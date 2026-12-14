@@ -9,3 +9,6 @@ demo-results/
 dist/
 build/
 *.npz.tmp
+
+# compiled extension from a developer build (cmake -S engine -B build)
+engine/python/bbo/_core*.so
