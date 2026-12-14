@@ -73,6 +73,16 @@ with the same context hash get the same mesh, node for node, wherever they sit o
 | Output | nodes (canonical frame), CCW triangles, material flag per triangle, edge/window flags, ownership (within 80 nm of the target and not closer to a neighbour), chip coordinates, a 128-bit mesh fingerprint, and exact checks. |
 | Layout | phase 1 hashes every target in parallel; equal hashes form a class whose representative (miss) is the smallest polygon index, i.e. the smallest quadkey; phase 2 meshes one target per class (or all, `reuse=False`). |
 
+**In the dashboard (test view):** the "Mask mesh (test)" card at the top of the side panel picks a
+layer, a halo and the orientation fold, and "Mesh targets in view" meshes every polygon of that layer
+whose centre is on screen (up to 400; zoom in further otherwise). Each distinct context hash is meshed
+once on the server (cached) and stamped on every copy; meshes are coloured by hash class, and a click on
+a shape shows its hash, mesh fingerprint and how many copies in view share it (drawn white). Endpoint:
+`/api/mesh?db=&layer=&x0=&y0=&x1=&y1=&halo=&fold=`. In an existing Codespace, pull `ehsan_branch`, run
+`pip install ./engine`, then restart `bbo-dashboard --demo --no-browser --host 0.0.0.0`.
+
+![Mesh view in the dashboard](docs/dashboard_mesh_view.png)
+
 Rules that make it deterministic: chip coordinates never enter the mesher; every decision is exact
 integer arithmetic; floating point is used only for the size field and the ideal apex (IEEE `+ - * / sqrt`,
 correctly rounded) and is rounded to the grid; `mesh.cpp` is compiled with `-ffp-contract=off` (no fused

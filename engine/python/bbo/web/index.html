@@ -40,6 +40,11 @@
   #toolbar button.on { background: var(--mint); color:#fff; }
   #err { position:absolute; left:50%; top:12px; transform:translateX(-50%); background:#ffe3da; color:#7a2510; padding:6px 10px; border-radius:6px; display:none; }
   label.chk { display:flex; align-items:center; gap:6px; }
+  .btn { font: inherit; border-radius:6px; border:1px solid var(--mint); background: var(--mint); color:#fff; padding:4px 9px; cursor:pointer; }
+  .btn.ghost { background:#fff; color: var(--deep); }
+  .btn:disabled { opacity:.6; cursor:wait; }
+  #meshCard select, #meshCard input[type=number] { font: inherit; padding:1px 4px; border:1px solid var(--mint-m); border-radius:4px; }
+  .hash { font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -52,6 +57,22 @@
 </header>
 <main>
   <aside>
+    <div class="card" id="meshCard">
+      <h2>Mask mesh (test)</h2>
+      <div class="small">Meshes every polygon of the chosen layer whose centre is in view. Equal context hashes share one mesh: it is built once and stamped on every copy. Colour = hash class. Click a shape to inspect it.</div>
+      <div class="kv" style="margin-top:6px; align-items:center">
+        <div>Layer</div><div><select id="mLayer"></select></div>
+        <div>Halo (db units)</div><div><input id="mHalo" type="number" value="100" min="10" max="2000" style="width:70px"></div>
+      </div>
+      <label class="chk"><input type="checkbox" id="mFold"> fold rotations and mirrors into one hash</label>
+      <label class="chk"><input type="checkbox" id="mFull"> draw full windows (not only owned triangles)</label>
+      <label class="chk"><input type="checkbox" id="mAuto"> re-mesh after each pan or zoom</label>
+      <div style="display:flex; gap:6px; margin:6px 0">
+        <button id="mGo" class="btn">Mesh targets in view</button><button id="mClr" class="btn ghost">Clear</button>
+      </div>
+      <div class="kv" id="mStats"></div>
+      <div class="kv" id="mSel" style="margin-top:6px"></div>
+    </div>
     <div class="card">
       <h2>This view</h2>
       <div class="big" id="vPolys">0</div>
@@ -151,6 +172,9 @@ async function selectLayout(id) {
     row.querySelector("input").onchange = (e) => { layerOn[i] = e.target.checked; dirty = true; };
     lw.appendChild(row);
   });
+  const ml = $("mLayer"); ml.innerHTML = "";
+  info.layers.forEach(([l, d], i) => { const o = document.createElement("option"); o.value = i; o.textContent = `${l}/${d}`; ml.appendChild(o); });
+  meshRes = null; meshSel = -1; $("mStats").innerHTML = ""; $("mSel").innerHTML = "";
   const [bx0, by0, bx1, by1] = info.bbox, bs = info.build_stats;
   const leafUm = Math.pow(2, info.log2s - info.leaf_level) * UM;
   const rows = [
@@ -263,6 +287,7 @@ function draw() {
   const [o0x, o0y] = toScreen(bx0, by1), [o1x, o1y] = toScreen(bx1, by0);
   ctx.strokeStyle = "#2bb58f88"; ctx.lineWidth = 1; ctx.strokeRect(o0x, o0y, o1x - o0x, o1y - o0y);
   if (showGrid) drawGrid(z, R);
+  if (meshRes) drawMesh();
   if (query) drawQuery();
   if (selBox) { ctx.strokeStyle = "#ffffff"; ctx.setLineDash([5, 4]); ctx.strokeRect(selBox[0], selBox[1], selBox[2] - selBox[0], selBox[3] - selBox[1]); ctx.setLineDash([]); }
   drawScale();
@@ -322,13 +347,115 @@ function drawScale() {
   $("scale").innerHTML = `<div style="width:${px}px;height:6px;border:2px solid #dff5ee;border-top:none;margin:2px 0 3px"></div>${fmtLen(nice)}`;
 }
 
+
+// ---- mask mesh overlay
+let meshRes = null, meshSel = -1, meshBusy = false;
+function orientApply(k, x, y) {
+  let a = x, b = y;
+  switch (k & 3) { case 0: a = x; b = y; break; case 1: a = -y; b = x; break; case 2: a = -x; b = -y; break; case 3: a = y; b = -x; break; }
+  if (k >= 4) a = -a;
+  return [a, b];
+}
+function orientInverse(k) { for (let j = 0; j < 8; j++) { const [p, q] = orientApply(k, 1, 2), [u, v] = orientApply(j, p, q); if (u === 1 && v === 2) return j; } return 0; }
+function classColor(m, a) { const h = (m * 137.508) % 360; return `hsla(${h}, 70%, 62%, ${a})`; }
+async function runMesh() {
+  if (!info || meshBusy) return;
+  meshBusy = true; $("mGo").disabled = true; $("mGo").textContent = "Meshing…";
+  const [ax, ay] = toWorld(0, H), [bx, by] = toWorld(W, 0);
+  const layer = +$("mLayer").value, halo = +$("mHalo").value || 100, fold = $("mFold").checked ? 1 : 0;
+  try {
+    const t = performance.now();
+    const j = await api(`/api/mesh?db=${dbId}&layer=${layer}&x0=${Math.floor(ax)}&y0=${Math.floor(ay)}&x1=${Math.ceil(bx)}&y1=${Math.ceil(by)}&halo=${halo}&fold=${fold}&max=400`);
+    if (j.error) { showErr(j.error); meshRes = null; $("mStats").innerHTML = `<div>Targets in view</div><div>${fmt(j.n_targets)}</div>`; return; }
+    showErr("");
+    // place every target's mesh in chip coordinates: chip = anchor + T^-1(nodes/q + shift)
+    for (const tg of j.targets) {
+      const m = j.meshes[tg.m], q = m.q, inv = orientInverse(tg.orient), n = m.nodes.length / 2;
+      const P = new Float64Array(2 * n);
+      for (let i = 0; i < n; i++) {
+        const [u, v] = orientApply(inv, m.nodes[2 * i] + tg.shift[0] * q, m.nodes[2 * i + 1] + tg.shift[1] * q);
+        P[2 * i] = tg.anchor[0] + u / q; P[2 * i + 1] = tg.anchor[1] + v / q;
+      }
+      tg.P = P;
+    }
+    j.ms_total = performance.now() - t;
+    meshRes = j; meshSel = -1;
+    const stamped = j.n_targets - j.n_hashes, nTri = j.targets.reduce((s, tg) => s + j.meshes[tg.m].tris.length / 3, 0);
+    const bad = j.meshes.filter(m => m.check).length;
+    $("mStats").innerHTML = [
+      ["Targets meshed", fmt(j.n_targets) + (j.n_skipped ? ` (${j.n_skipped} skipped)` : "")],
+      ["Distinct hashes", fmt(j.n_hashes)], ["Meshes built now", fmt(j.n_built)],
+      ["Reused from cache", fmt(j.n_hashes - j.n_built)], ["Copies stamped", fmt(stamped)],
+      ["Triangles drawn (all)", fmt(nTri)], ["Exact checks", bad ? `${bad} failed` : "all pass"],
+      ["Hash / mesh time", `${j.t_hash_ms.toFixed(0)} / ${j.t_mesh_ms.toFixed(0)} ms`],
+    ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("") + (j.n_skipped ? `<div class="small" style="grid-column:1/3">${j.skip_reason}</div>` : "");
+    $("mSel").innerHTML = "";
+  } catch (err) { showErr(String(err)); }
+  finally { meshBusy = false; $("mGo").disabled = false; $("mGo").textContent = "Mesh targets in view"; dirty = true; }
+}
+function drawMesh() {
+  const full = $("mFull").checked, j = meshRes;
+  const lw = Math.max(0.35, Math.min(1, 6 / Math.sqrt(1 / res + 1)));
+  for (const pass of [0, 1]) {               // pass 0: everything, pass 1: the selected class on top
+    for (const tg of j.targets) {
+      const sel = tg.m === meshSel;
+      if ((pass === 1) !== sel) continue;
+      const m = j.meshes[tg.m], T = m.tris, P = tg.P, own = m.owned;
+      const fill = new Path2D(), edge = new Path2D();
+      for (let t = 0; t < T.length; t += 3) {
+        const a = T[t], b = T[t + 1], c = T[t + 2];
+        if (!full && !(own[a] && own[b] && own[c])) continue;
+        const [x1, y1] = toScreen(P[2 * a], P[2 * a + 1]), [x2, y2] = toScreen(P[2 * b], P[2 * b + 1]), [x3, y3] = toScreen(P[2 * c], P[2 * c + 1]);
+        const pth = m.mat[t / 3] ? fill : null;
+        if (pth) { pth.moveTo(x1, y1); pth.lineTo(x2, y2); pth.lineTo(x3, y3); pth.closePath(); }
+        edge.moveTo(x1, y1); edge.lineTo(x2, y2); edge.lineTo(x3, y3); edge.closePath();
+      }
+      ctx.fillStyle = sel ? "rgba(255,255,255,.28)" : classColor(tg.m, 0.18); ctx.fill(fill);
+      ctx.strokeStyle = sel ? "#ffffff" : classColor(tg.m, 0.9); ctx.lineWidth = sel ? lw * 1.4 : lw; ctx.stroke(edge);
+      if (sel) {
+        const [px, py] = toScreen(tg.anchor[0], tg.anchor[1]);
+        ctx.fillStyle = "#f28f6b"; ctx.beginPath(); ctx.arc(px, py, 4, 0, 2 * Math.PI); ctx.fill();
+      }
+    }
+  }
+}
+function pickMesh(sx, sy) {
+  if (!meshRes) return false;
+  const [wx, wy] = toWorld(sx, sy);
+  let best = null, area = Infinity;
+  for (const tg of meshRes.targets) {
+    const [a, b, c, d] = tg.box;
+    if (wx >= a && wx <= c && wy >= b && wy <= d && (c - a) * (d - b) < area) { best = tg; area = (c - a) * (d - b); }
+  }
+  meshSel = best ? best.m : -1;
+  if (best) {
+    const m = meshRes.meshes[best.m];
+    const members = meshRes.targets.filter(t => t.m === best.m);
+    $("mSel").innerHTML = [
+      ["Selected polygon", best.poly], ["Context hash", `<span class="hash">${m.hash.slice(0, 16)}…</span>`],
+      ["Mesh fingerprint", `<span class="hash">${m.fingerprint.slice(0, 16)}…</span>`],
+      ["Copies in view", `${members.length} (white)`], ["Nodes / triangles", `${fmt(m.nodes.length / 2)} / ${fmt(m.tris.length / 3)}`],
+      ["Owned nodes", fmt(m.owned.reduce((s, v) => s + v, 0))], ["Smallest angle", m.min_angle + "°"],
+      ["Anchor (db units)", `${best.anchor[0]}, ${best.anchor[1]}`], ["Orientation", best.orient],
+      ["Exact check", m.check || "pass"], ["Built from polygon", m.built_from],
+    ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  } else $("mSel").innerHTML = "";
+  dirty = true;
+  return !!best;
+}
+$("mGo").onclick = runMesh;
+$("mClr").onclick = () => { meshRes = null; meshSel = -1; $("mStats").innerHTML = ""; $("mSel").innerHTML = ""; dirty = true; };
+$("mFull").onchange = () => { dirty = true; };
+let meshTimer = null;
+function autoMesh() { if (!$("mAuto").checked) return; clearTimeout(meshTimer); meshTimer = setTimeout(runMesh, 400); }
+
 function frame() { if (dirty) draw(); requestAnimationFrame(frame); }
 
 // ---- interaction
 let drag = null;
 canvas.addEventListener("mousedown", (e) => {
   if (e.shiftKey) { selBox = [e.offsetX, e.offsetY, e.offsetX, e.offsetY]; drag = { sel: true }; }
-  else { drag = { x: e.clientX, y: e.clientY, cx, cy }; canvas.classList.add("drag"); }
+  else { drag = { x: e.clientX, y: e.clientY, cx, cy, sx: e.offsetX, sy: e.offsetY }; canvas.classList.add("drag"); }
 });
 window.addEventListener("mousemove", (e) => {
   const r = canvas.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
@@ -343,7 +470,11 @@ window.addEventListener("mousemove", (e) => {
   if (drag.sel) { selBox[2] = sx; selBox[3] = sy; dirty = true; return; }
   cx = drag.cx - (e.clientX - drag.x) * res; cy = drag.cy + (e.clientY - drag.y) * res; dirty = true;
 });
-window.addEventListener("mouseup", async () => {
+window.addEventListener("mouseup", async (e) => {
+  if (drag && !drag.sel) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 3) pickMesh(drag.sx, drag.sy);
+    else autoMesh();
+  }
   if (drag && drag.sel && selBox) {
     const [ax, ay] = toWorld(Math.min(selBox[0], selBox[2]), Math.max(selBox[1], selBox[3]));
     const [bx, by] = toWorld(Math.max(selBox[0], selBox[2]), Math.min(selBox[1], selBox[3]));
@@ -361,7 +492,7 @@ window.addEventListener("mouseup", async () => {
   }
   drag = null; canvas.classList.remove("drag");
 });
-canvas.addEventListener("wheel", (e) => { e.preventDefault(); if (info) zoomAt(e.offsetX, e.offsetY, Math.pow(2, e.deltaY * (e.deltaMode ? 0.05 : 0.002))); }, { passive: false });
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); if (info) { zoomAt(e.offsetX, e.offsetY, Math.pow(2, e.deltaY * (e.deltaMode ? 0.05 : 0.002))); autoMesh(); } }, { passive: false });
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
   const step = 80 * res;

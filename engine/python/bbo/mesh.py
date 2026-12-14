@@ -20,7 +20,7 @@ own_dist=80, smooth_iters=6.
 """
 from . import _core
 
-__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "mesh_layout"]
+__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "context_target", "mesh_layout"]
 
 
 def _db(layout):
@@ -40,6 +40,11 @@ def context_polygons(polys, target, **params):
 def mesh_target(layout, poly_index, **params):
     """Mesh one polygon of an opened layout (bbo.open) on its own layer."""
     return _core.mesh_target(_db(layout), int(poly_index), params)
+
+
+def context_target(layout, poly_index, **params):
+    """Context hash and placement only (hash, orient, anchor, shift, w, h, R); no mesh."""
+    return _core.context_target(_db(layout), int(poly_index), params)
 
 
 def mesh_layout(layout, layer=0, threads=1, reuse=True, seed=0, max_targets=-1, **params):

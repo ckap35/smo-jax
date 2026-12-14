@@ -183,6 +183,16 @@ NB_MODULE(_core, m) {
         c = bm::make_context(P, tp, p); me = bm::make_mesh(c, p); }
       return mesh_dict(c, me);
     }, "db"_a, "target"_a, "params"_a = nb::dict());
+  m.def("context_target", [](const bbo::Database& db, uint64_t target, nb::dict params) {
+      auto p = params_from(params);
+      bm::Context c;
+      { nb::gil_scoped_release r; size_t tp = 0; auto P = bm::window_polys(db, target, p, &tp); c = bm::make_context(P, tp, p); }
+      nb::dict d;
+      d["hash"] = hex128(c.hash); d["orient"] = c.orient;
+      d["anchor"] = nb::make_tuple(c.ax, c.ay); d["shift"] = nb::make_tuple(c.sx, c.sy);
+      d["w"] = c.w; d["h"] = c.h; d["R"] = c.R;
+      return d;
+    }, "db"_a, "target"_a, "params"_a = nb::dict());
   m.def("mesh_layout", [](const bbo::Database& db, int layer, nb::dict params, int threads, bool reuse, uint64_t seed, int64_t max_targets) {
       auto p = params_from(params);
       bm::LayoutResult R;
