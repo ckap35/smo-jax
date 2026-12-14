@@ -38,6 +38,7 @@ static bm::Params params_from(nb::dict d) {
     else if (key == "grade") p.grade = nb::cast<double>(v);
     else if (key == "own_dist") p.own_dist = nb::cast<double>(v);
     else if (key == "smooth_iters") p.smooth_iters = nb::cast<int>(v);
+    else if (key == "territory") p.territory = nb::cast<bool>(v);
     else throw nb::value_error(("unknown mesh parameter: " + key).c_str());
   }
   return p;
@@ -87,6 +88,10 @@ static nb::dict mesh_dict(const bm::Context& c, const bm::Mesh& m) {
   d["fingerprint"] = hex128(m.fingerprint);
   d["min_angle_deg"] = m.min_angle_deg; d["front_steps"] = m.n_front_steps;
   d["check"] = bm::check_mesh(c, m);
+  d["n_ties"] = m.n_ties;
+  nb::list dom;
+  for (auto& L : m.domain) { std::vector<int64_t> xy; for (auto& v : L) { xy.push_back(v.x); xy.push_back(v.y); } dom.append(np_mat(xy, 2)); }
+  d["domain"] = dom;
   return d;
 }
 static std::vector<bm::Ring> rings_from(nb::list polys) {
@@ -192,6 +197,20 @@ NB_MODULE(_core, m) {
       d["anchor"] = nb::make_tuple(c.ax, c.ay); d["shift"] = nb::make_tuple(c.sx, c.sy);
       d["w"] = c.w; d["h"] = c.h; d["R"] = c.R;
       return d;
+    }, "db"_a, "target"_a, "params"_a = nb::dict());
+  m.def("territories_target", [](const bbo::Database& db, uint64_t target, nb::dict params) {
+      auto p = params_from(params);
+      p.territory = true;
+      bm::Context c;
+      std::vector<std::vector<std::vector<bm::Pt>>> T;
+      { nb::gil_scoped_release r; size_t tp = 0; auto P = bm::window_polys(db, target, p, &tp); c = bm::make_context(P, tp, p); T = bm::territories(c, p, nullptr); }
+      nb::list tl;   // target's territory first, then its neighbours'; loops in the standard frame, mesh units
+      for (auto& terr : T) {
+        nb::list ll;
+        for (auto& L : terr) { std::vector<int64_t> xy; for (auto& v : L) { xy.push_back(v.x); xy.push_back(v.y); } ll.append(np_mat(xy, 2)); }
+        tl.append(ll);
+      }
+      return tl;
     }, "db"_a, "target"_a, "params"_a = nb::dict());
   m.def("mesh_layout", [](const bbo::Database& db, int layer, nb::dict params, int threads, bool reuse, uint64_t seed, int64_t max_targets) {
       auto p = params_from(params);

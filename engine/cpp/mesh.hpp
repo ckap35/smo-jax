@@ -26,13 +26,15 @@ inline bool operator==(const Pt& a, const Pt& b) { return a.x == b.x && a.y == b
 inline bool operator<(const Pt& a, const Pt& b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 
 struct Params {
-  i64 halo = 100;          // window = target bbox + halo on every side (dbu)
+  i64 halo = 200;          // window = target bbox + halo on every side (dbu); territory mode needs halo >= 2 * own_dist
   bool fold_orient = false;// fold the 8 rotations/mirrors into one hash (only for symmetric sources)
   int q = 4;               // mesh grid: nodes snap to 1/q dbu (q = 4 -> 0.25 nm when dbu = 1 nm)
   double hmin = 14;        // size field h = min(hmax, hmin + grade * d_edge)   (dbu)
   double hmax = 42;
   double grade = 0.3;
-  double own_dist = 80;    // a node belongs to the target if within own_dist and closer to it than to any neighbour
+  double own_dist = 80;    // territory: points closer to the target than to any other polygon, up to own_dist (L-inf)
+  bool territory = true;   // true: mesh only the target's territory, borders shared exactly with the neighbours
+                           // false: mesh the whole window (overlaps the neighbours' meshes; v0.1 behaviour)
   int smooth_iters = 6;    // Laplacian smoothing rounds (Gauss-Seidel in node order, boundary fixed)
 };
 
@@ -56,10 +58,12 @@ struct Mesh {
   std::vector<Pt> nodes;                       // canonical frame, units of 1/q dbu, canonical order (y, then x)
   std::vector<std::array<int32_t, 3>> tris;    // CCW, canonical order
   std::vector<uint8_t> tri_material;           // 1 = inside the mask polygons
-  std::vector<uint8_t> node_kind;              // bit0 on a polygon edge, bit1 on the window boundary
+  std::vector<uint8_t> node_kind;              // bit0 on a polygon edge, bit1 on the window boundary, bit2 on the territory border
+  std::vector<std::vector<Pt>> domain;         // meshed region (territory or window), mesh units, region on the left
   std::vector<uint8_t> owned;                  // 1 = variable owned by the target
   uint64_t fingerprint[2] = {0, 0};            // 128-bit hash of nodes, tris, flags
   double min_angle_deg = 0;
+  int n_ties = 0;                              // 2D exact ties met while building territories (expected 0)
   int n_front_steps = 0;
 };
 
@@ -72,6 +76,9 @@ Mesh make_mesh(const Context& c, const Params& p);
 std::vector<std::array<double, 2>> nodes_to_chip(const Context& c, const Mesh& m);
 // Exact checks: positive areas, conforming edges, area sums equal window and material areas.
 std::string check_mesh(const Context& c, const Mesh& m);
+// Territories (mesh units, region on the left) of every merged polygon whose box is within 2*own_dist of the
+// target's box; element 0 is the target's own. Used by make_mesh; exposed for tests and drawing.
+std::vector<std::vector<std::vector<Pt>>> territories(const Context& c, const Params& p, int* n_ties = nullptr);
 
 // Polygons of one layer around a target, read from the layout database.
 std::vector<Ring> window_polys(const Database& db, uint64_t target, const Params& p, size_t* target_pos);

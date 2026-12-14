@@ -68,9 +68,10 @@ with the same context hash get the same mesh, node for node, wherever they sit o
 
 | Step | What it does |
 |---|---|
-| Context | window = target bbox + `halo` (default 100 nm), the layer's polygons in it merged (Manhattan, exact), outlines traced with material on the left, anchored at the target's lower-left corner, each loop started at its lowest-left corner, loops sorted; optional fold over the 8 rotations/mirrors (`fold_orient=True`, only for symmetric sources). The integer list is hashed (128-bit MurmurHash3). |
+| Context | window = target bbox + `halo` (default 200 nm), the layer's polygons in it merged (Manhattan, exact), outlines traced with material on the left, anchored at the target's lower-left corner, each loop started at its lowest-left corner, loops sorted; optional fold over the 8 rotations/mirrors (`fold_orient=True`, only for symmetric sources). The integer list is hashed (128-bit MurmurHash3). |
 | Mesh | advancing front (guide Part 14) built only from that standard form: integer coordinates on a 1/q nm grid (q = 4, 0.25 nm), exact integer predicates, shortest front edge first with node-number tie-breaks, best-shaped candidate by an exact integer quality, size field h = min(42, 14 + 0.3 d) nm, 6 rounds of integer Laplacian smoothing, nodes renumbered canonically (by y, then x). |
-| Output | nodes (canonical frame), CCW triangles, material flag per triangle, edge/window flags, ownership (within 80 nm of the target and not closer to a neighbour), chip coordinates, a 128-bit mesh fingerprint, and exact checks. |
+| Territory (default) | the target meshes only its own region: the points closer to it than to any other polygon (L-inf gap first, Euclidean order on ties) and at most 80 nm (`own_dist`) away. All region borders lie on lines x = k/2, y = k/2, x +- y = k nm, so they are computed exactly (convex pieces clipped by exact integer half-planes, joined by exact edge cancellation). Both neighbours compute a shared border from the same geometry and split it by the same rule (piece count from its length and its exact distance to the target, points rounded half to even), so neighbouring meshes meet node for node: one mesh, no overlap, no gap. Needs `halo >= 2 * own_dist`. `territory=False` is the old mode (each target meshes its whole window alone). |
+| Output | nodes (canonical frame), CCW triangles, material flag per triangle, edge/window/border flags, the meshed region (`domain`), chip coordinates, a 128-bit mesh fingerprint, and exact checks. |
 | Layout | phase 1 hashes every target in parallel; equal hashes form a class whose representative (miss) is the smallest polygon index, i.e. the smallest quadkey; phase 2 meshes one target per class (or all, `reuse=False`). |
 
 **In the dashboard (test view):** the "Mask mesh (test)" card at the top of the side panel picks a
@@ -78,10 +79,11 @@ layer, a halo and the orientation fold, and "Mesh targets in view" meshes every 
 whose centre is on screen (up to 400; zoom in further otherwise). Each distinct context hash is meshed
 once on the server (cached) and stamped on every copy; meshes are coloured by hash class, and a click on
 a shape shows its hash, mesh fingerprint and how many copies in view share it (drawn white). Endpoint:
-`/api/mesh?db=&layer=&x0=&y0=&x1=&y1=&halo=&fold=`. In an existing Codespace, pull `ehsan_branch`, run
+`/api/mesh?db=&layer=&x0=&y0=&x1=&y1=&halo=&fold=&terr=`. Region outlines are drawn in yellow; "old mode"
+switches back to independent window meshes for comparison. In an existing Codespace, pull `ehsan_branch`, run
 `pip install ./engine`, then restart `bbo-dashboard --demo --no-browser --host 0.0.0.0`.
 
-![Mesh view in the dashboard](docs/dashboard_mesh_view.png)
+![Region meshes joined edge for edge](docs/dashboard_territory_mesh.png)
 
 Rules that make it deterministic: chip coordinates never enter the mesher; every decision is exact
 integer arithmetic; floating point is used only for the size field and the ideal apex (IEEE `+ - * / sqrt`,
@@ -92,18 +94,18 @@ multiply-add); `atan2` is used only for reported statistics.
 
 Test: `python tests/test_mesh_hash.py` builds a GDS with the 10 ICCAD 2013 clips placed 6 times each at
 odd-nm positions (some across quadkey leaf-tile corners), 8 rotated/mirrored copies and one copy with a
-polygon moved 1 nm, then checks (all pass, 2026-12-14, 4-core Linux):
+polygon moved 1 nm, then checks (all pass, 2026-12-14, 4-core Linux, territory mode, halo 200 nm):
 
-- 393 targets, every one meshed independently: all 59 classes with 2+ members (346 targets, members in up to 5 different leaf tiles) have one mesh fingerprint each; no two classes share one.
-- Node-for-node comparison of a member pair in each of the 59 classes: identical canonical nodes, triangles and flags; chip coordinates differ by exactly the translation.
-- Same hashes, classes and fingerprints with 1, 3, 4 and 8 threads and shuffled work orders, and in reuse mode (106 meshes, the rest stamped). Same digest with gcc 13 -O3 and clang 18 -O3 -march=native.
-- Exact checks on all 106 class meshes: positive triangles, conforming edges, triangle areas sum exactly to the window and polygon areas.
-- `fold_orient=True`: the 59 targets of the rotated/mirrored copies share the original's hash, and their chip meshes are exactly the original mesh rotated/mirrored (12 through an equivalent symmetry, because their window is itself symmetric).
-- A 1 nm move of one polygon changes hash and mesh of the 5 targets whose window sees it and of none of the other 5.
-- 293 to 3389 nodes per mesh (median 578); all 393 targets in 0.57 s on 4 threads; smallest angle 7.1 degrees.
+- 393 targets, every one meshed independently: all 58 classes with 2+ members (341 targets, members in up to 4 different leaf tiles) have one mesh fingerprint each. (106 distinct meshes for 110 hashes: a few windows differ only where the region does not look.)
+- Node-for-node comparison of a member pair in each of the 58 classes: identical canonical nodes, triangles and flags; chip coordinates differ by exactly the translation.
+- Same hashes, classes and fingerprints with 1, 3, 4 and 8 threads and shuffled work orders, and in reuse mode (110 meshes, the rest stamped).
+- Exact checks on all 110 class meshes: positive triangles, conforming edges, triangle areas sum exactly to the region and polygon areas.
+- `fold_orient=True`: the 59 targets of the rotated/mirrored copies share the original's hash, and their chip meshes are exactly the original mesh rotated/mirrored.
+- A 1 nm move of one polygon changes the hash of the 7 targets whose window sees it (5 of their meshes change) and neither hash nor mesh of the other 3.
+- One mesh over the chip: the 393 target meshes placed on the chip (314,704 triangles) have no directed edge twice, every edge between two regions is matched by the neighbour, and the triangle area equals the area of the union of the regions (no overlap, no gap); 0 exact distance ties.
+- 121 to 2564 nodes per mesh (median 308); all 393 targets in 3.2 s on 4 threads; smallest angle 4.2 degrees.
 
-Limits (v0.1): merging is Manhattan only (non-Manhattan polygons raise an error; Clipper2 is the planned
-fix); one layer per context; each target's mesh covers its own window, so neighbouring windows overlap
-and are not stitched into one chip mesh (ownership decides which nodes carry a target's variables);
-thin neighbour slivers cut by the window give the smallest angles; same-mesh across machines relies on
+Limits (v0.1): merging is Manhattan only (non-Manhattan polygons raise an error); one layer per
+context; tiny steps in region borders (under 1 nm, where diagonal and straight borders meet) give the
+smallest angles; region building is ~5x slower than the old window mesh (not optimised); same-mesh across machines relies on
 IEEE double arithmetic and was checked on two compilers on x86-64, not yet on ARM (Apple silicon).

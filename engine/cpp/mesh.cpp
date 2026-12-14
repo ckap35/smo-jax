@@ -372,6 +372,270 @@ static int winding(const std::vector<std::vector<Pt>>& loops, const std::vector<
   return w;
 }
 
+
+// ------------------------------------------------------------------ territories
+// Territory of a merged polygon P: points x with K_P(x) <=lex K_O(x) for every other polygon O and
+// M_P(x) <= own_dist, where K(x) = (M, m) = (max, min) of the x- and y-gaps from x to the nearest
+// rectangle of the polygon: L-infinity distance first, ties broken by the Euclidean one. Every border
+// is then made of lines x = k/2, y = k/2, x +- y = k (k integer dbu), so every vertex sits exactly on
+// the 1/2 dbu grid and two neighbours compute bit-identical borders with integer arithmetic only.
+namespace {
+struct Lin { i64 a, b, c; i128 at(const Pt& p) const { return i128(a) * p.x + i128(b) * p.y + c; } };
+inline Lin lsub(const Lin& u, const Lin& v) { return {u.a - v.a, u.b - v.b, u.c - v.c}; }
+inline Lin lneg(const Lin& u) { return {-u.a, -u.b, -u.c}; }
+struct Piece { std::vector<Lin> hp; Lin M, m; };
+struct TRect { i64 x0, y0, x1, y1; int comp; };
+using Poly = std::vector<Pt>;
+
+// the 13 convex pieces of the plane where a rectangle's key (M, m) is linear
+std::vector<Piece> rect_pieces(const TRect& r) {
+  std::vector<Piece> P;
+  const Lin Z{0, 0, 0};
+  const Lin gxL{-1, 0, r.x0}, gxR{1, 0, -r.x1}, gyB{0, -1, r.y0}, gyT{0, 1, -r.y1};
+  const Lin inX0{1, 0, -r.x0}, inX1{-1, 0, r.x1}, inY0{0, 1, -r.y0}, inY1{0, -1, r.y1};
+  P.push_back({{inX0, inX1, inY0, inY1}, Z, Z});
+  P.push_back({{gxL, inY0, inY1}, gxL, Z});
+  P.push_back({{gxR, inY0, inY1}, gxR, Z});
+  P.push_back({{gyB, inX0, inX1}, gyB, Z});
+  P.push_back({{gyT, inX0, inX1}, gyT, Z});
+  auto corner = [&](const Lin& gx, const Lin& gy) {
+    Lin d = lsub(gx, gy);
+    P.push_back({{gx, gy, d}, gx, gy});
+    P.push_back({{gx, gy, lneg(d)}, gy, gx});
+  };
+  corner(gxL, gyB); corner(gxR, gyB); corner(gxL, gyT); corner(gxR, gyT);
+  return P;
+}
+i64 rdiv_sym(i128 s, i128 d) {   // round(s/d), halves away from zero, d != 0
+  if (d < 0) { s = -s; d = -d; }
+  return s >= 0 ? i64((2 * s + d) / (2 * d)) : -i64((-2 * s + d) / (2 * d));
+}
+i64 rdiv_even(i128 s, i128 d) {   // round(s/d), halves to even, d > 0
+  i128 f = s / d, r = s % d;
+  if (r < 0) { r += d; f -= 1; }   // floor
+  if (2 * r > d || (2 * r == d && (f & 1))) f += 1;
+  return i64(f);
+}
+Poly clip_hp(const Poly& in, const Lin& L, bool& inexact) {
+  Poly out;
+  const size_t n = in.size();
+  for (size_t i = 0; i < n; ++i) {
+    const Pt &P = in[i], &Q = in[(i + 1) % n];
+    i128 fP = L.at(P), fQ = L.at(Q);
+    if (fP >= 0) out.push_back(P);
+    if ((fP > 0 && fQ < 0) || (fP < 0 && fQ > 0)) {
+      i128 den = fP - fQ, nx = i128(Q.x - P.x) * fP, ny = i128(Q.y - P.y) * fP;
+      if (nx % den != 0 || ny % den != 0) inexact = true;
+      out.push_back({P.x + rdiv_sym(nx, den), P.y + rdiv_sym(ny, den)});
+    }
+  }
+  Poly o2;
+  for (auto& v : out) if (o2.empty() || !(o2.back() == v)) o2.push_back(v);
+  while (o2.size() > 1 && o2.front() == o2.back()) o2.pop_back();
+  i128 a2 = 0;
+  for (size_t i = 0; i < o2.size(); ++i) a2 += i128(o2[i].x) * o2[(i + 1) % o2.size()].y - i128(o2[(i + 1) % o2.size()].x) * o2[i].y;
+  if (o2.size() < 3 || a2 <= 0) o2.clear();
+  return o2;
+}
+
+// Material of the standard form as rectangles (mesh units) with a component id per merged polygon.
+std::vector<TRect> material_rects(const Context& c, i64 q, int& tcomp, int& ncomp) {
+  std::vector<i64> xs, ys;
+  for (auto& L : c.loops) for (auto& v : L) { xs.push_back(v.x * q); ys.push_back(v.y * q); }
+  std::sort(xs.begin(), xs.end()); xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+  std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+  tcomp = -1; ncomp = 0;
+  if (xs.size() < 2 || ys.size() < 2) return {};
+  const size_t nx = xs.size() - 1, ny = ys.size() - 1;
+  std::vector<int> wind(nx * ny, 0);
+  for (auto& L : c.loops)
+    for (size_t i = 0; i < L.size(); ++i) {   // vertical edges: winding to the right of them
+      Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
+      if (a.x != b.x) continue;
+      int sgn_ = b.y > a.y ? 1 : -1;
+      size_t i0 = size_t(std::lower_bound(xs.begin(), xs.end(), a.x) - xs.begin());
+      size_t j0 = size_t(std::lower_bound(ys.begin(), ys.end(), std::min(a.y, b.y)) - ys.begin());
+      size_t j1 = size_t(std::lower_bound(ys.begin(), ys.end(), std::max(a.y, b.y)) - ys.begin());
+      for (size_t j = j0; j < j1; ++j) for (size_t i = i0; i < nx; ++i) wind[j * nx + i] -= sgn_;
+    }
+  std::vector<int> comp(nx * ny, -1);
+  std::vector<size_t> st;
+  for (size_t c0 = 0; c0 < nx * ny; ++c0) {
+    if (!wind[c0] || comp[c0] >= 0) continue;
+    int id = ncomp++;
+    comp[c0] = id; st.push_back(c0);
+    while (!st.empty()) {
+      size_t cc = st.back(); st.pop_back();
+      size_t i = cc % nx, j = cc / nx;
+      size_t nb[4]; int k = 0;
+      if (i > 0) nb[k++] = cc - 1;
+      if (i + 1 < nx) nb[k++] = cc + 1;
+      if (j > 0) nb[k++] = cc - nx;
+      if (j + 1 < ny) nb[k++] = cc + nx;
+      for (int t = 0; t < k; ++t) if (wind[nb[t]] && comp[nb[t]] < 0) { comp[nb[t]] = id; st.push_back(nb[t]); }
+    }
+  }
+  // the target's component: the cell on the material side of a target loop's first edge
+  for (size_t li = 0; li < c.loops.size() && tcomp < 0; ++li) {
+    if (!c.loop_target[li]) continue;
+    const auto& L = c.loops[li];
+    Pt a{L[0].x * q, L[0].y * q}, b{L[1 % L.size()].x * q, L[1 % L.size()].y * q};
+    auto ix = [&](i64 v) { return size_t(std::lower_bound(xs.begin(), xs.end(), v) - xs.begin()); };
+    auto iy = [&](i64 v) { return size_t(std::lower_bound(ys.begin(), ys.end(), v) - ys.begin()); };
+    size_t i, j;
+    if (a.y == b.y) { i = ix(std::min(a.x, b.x)); j = b.x > a.x ? iy(a.y) : iy(a.y) - 1; }
+    else { j = iy(std::min(a.y, b.y)); i = b.y > a.y ? ix(a.x) - 1 : ix(a.x); }
+    if (i < nx && j < ny) tcomp = comp[j * nx + i];
+  }
+  std::vector<TRect> R;
+  for (size_t j = 0; j < ny; ++j)
+    for (size_t i = 0; i < nx;) {
+      if (!wind[j * nx + i]) { ++i; continue; }
+      size_t k = i;
+      while (k < nx && wind[j * nx + k] && comp[j * nx + k] == comp[j * nx + i]) ++k;
+      R.push_back({xs[i], ys[j], xs[k], ys[j + 1], comp[j * nx + i]});
+      i = k;
+    }
+  return R;
+}
+// Exact union of convex CCW pieces with disjoint interiors: split every edge at every piece vertex
+// lying on it, cancel opposite directed sub-edges, chain the rest into loops (material on the left;
+// at a vertex with several outgoing edges take the leftmost turn so touching loops stay separate).
+std::vector<std::vector<Pt>> union_loops(const std::vector<Poly>& parts) {
+  std::set<Pt> V;
+  for (auto& pc : parts) for (auto& v : pc) V.insert(v);
+  std::map<std::pair<Pt, Pt>, int> E;
+  for (auto& pc : parts)
+    for (size_t i = 0; i < pc.size(); ++i) {
+      const Pt a = pc[i], b = pc[(i + 1) % pc.size()];
+      std::vector<Pt> cut{a, b};
+      const Pt lo = std::min(a, b), hi = std::max(a, b);
+      for (auto it = V.lower_bound(lo); it != V.end() && !(hi < *it); ++it)
+        if (!(*it == a) && !(*it == b) && orient(a, b, *it) == 0 && on_seg(a, b, *it)) cut.push_back(*it);
+      std::sort(cut.begin(), cut.end(), [&](const Pt& u, const Pt& v) {
+        return i128(u.x - a.x) * (u.x - a.x) + i128(u.y - a.y) * (u.y - a.y) < i128(v.x - a.x) * (v.x - a.x) + i128(v.y - a.y) * (v.y - a.y);
+      });
+      for (size_t k = 0; k + 1 < cut.size(); ++k) {
+        auto rev = E.find({cut[k + 1], cut[k]});
+        if (rev != E.end()) { if (--rev->second == 0) E.erase(rev); }
+        else ++E[{cut[k], cut[k + 1]}];
+      }
+    }
+  std::multimap<Pt, Pt> out;
+  for (auto& [e, n] : E) for (int k = 0; k < n; ++k) out.insert({e.first, e.second});
+  std::vector<std::vector<Pt>> loops;
+  while (!out.empty()) {
+    auto it = out.begin();
+    const Pt start = it->first;
+    Pt prev = it->first, curp = it->second;
+    out.erase(it);
+    std::vector<Pt> L{start};
+    while (!(curp == start)) {
+      L.push_back(curp);
+      auto rg = out.equal_range(curp);
+      if (rg.first == rg.second) throw std::runtime_error("territory union: open boundary chain");
+      auto best = rg.first;
+      for (auto jt = std::next(rg.first); jt != rg.second; ++jt) {   // leftmost turn: clockwise from the way back
+        auto ang = [&](const Pt& w) { return ang_key(w.x - curp.x, w.y - curp.y, prev.x - curp.x, prev.y - curp.y); };
+        if (ang_cmp(ang(jt->second), ang(best->second)) < 0) best = jt;
+      }
+      prev = curp; curp = best->second;
+      out.erase(best);
+    }
+    canonical_loop(L);
+    if (L.size() >= 3) loops.push_back(std::move(L));
+  }
+  return loops;
+}
+
+i64 rect_gap(const TRect& a, const TRect& b) {   // L-inf gap between two rectangles
+  i64 gx = std::max<i64>({a.x0 - b.x1, b.x0 - a.x1, 0}), gy = std::max<i64>({a.y0 - b.y1, b.y0 - a.y1, 0});
+  return std::max(gx, gy);
+}
+}  // namespace
+
+std::vector<std::vector<std::vector<Pt>>> territories(const Context& c, const Params& p, int* n_ties) {
+  const i64 q = p.q, D = std::llround(p.own_dist * q);
+  if (c.R * q < 2 * D) throw std::runtime_error("territory mode needs halo >= 2 * own_dist");
+  int tcomp = -1, ncomp = 0;
+  std::vector<TRect> R = material_rects(c, q, tcomp, ncomp);
+  if (tcomp < 0) throw std::runtime_error("target component not found");
+  std::vector<TRect> cb(size_t(ncomp), TRect{INT64_MAX, INT64_MAX, INT64_MIN, INT64_MIN, 0});
+  for (auto& r : R) {
+    auto& b = cb[size_t(r.comp)];
+    b.x0 = std::min(b.x0, r.x0); b.y0 = std::min(b.y0, r.y0); b.x1 = std::max(b.x1, r.x1); b.y1 = std::max(b.y1, r.y1);
+  }
+  std::vector<int> want{tcomp};
+  for (int k = 0; k < ncomp; ++k) if (k != tcomp && rect_gap(cb[size_t(k)], cb[size_t(tcomp)]) <= 2 * D) want.push_back(k);
+  int ties = 0;
+  bool inexact = false;
+  std::vector<std::vector<std::vector<Pt>>> out;
+  for (int P : want) {
+    // territory of P as a list of convex pieces with disjoint interiors, all from exact half-plane clips
+    std::vector<Poly> parts;
+    for (const TRect& r : R) {
+      if (r.comp != P) continue;
+      Poly B{{r.x0 - D, r.y0 - D}, {r.x1 + D, r.y0 - D}, {r.x1 + D, r.y1 + D}, {r.x0 - D, r.y1 + D}};
+      std::vector<std::pair<Poly, Piece>> rp;
+      for (auto& pc : rect_pieces(r)) {
+        Poly poly = B;
+        for (auto& h : pc.hp) { poly = clip_hp(poly, h, inexact); if (poly.empty()) break; }
+        if (!poly.empty()) rp.push_back({std::move(poly), pc});
+      }
+      // pieces of B where r is closer than every other rectangle (other rectangles of P included, so the
+      // pieces of different rectangles of P do not overlap), refined neighbour by neighbour
+      std::vector<Poly> cur{B};
+      for (const TRect& s : R) {
+        if (&s == &r || rect_gap(r, s) > 2 * D) continue;
+        auto sp = rect_pieces(s);
+        std::vector<std::vector<Lin>> W;   // convex cells (half-plane lists) where r beats s
+        for (auto& [poly, pr] : rp)
+          for (auto& ps : sp) {
+            Poly cell = poly;
+            for (auto& h : ps.hp) { cell = clip_hp(cell, h, inexact); if (cell.empty()) break; }
+            if (cell.empty()) continue;
+            std::vector<Lin> hl = pr.hp;
+            hl.insert(hl.end(), ps.hp.begin(), ps.hp.end());
+            Lin dM = lsub(ps.M, pr.M);
+            Lin cond = dM;
+            if (dM.a == 0 && dM.b == 0) {
+              if (dM.c < 0) continue;
+              if (dM.c > 0) { W.push_back(std::move(hl)); continue; }
+              cond = lsub(ps.m, pr.m);
+              if (cond.a == 0 && cond.b == 0) {
+                if (cond.c < 0) continue;
+                if (cond.c == 0) {   // exact tie on an area: smaller (y0, x0) rectangle wins
+                  if (s.comp != P) ++ties;
+                  if (std::make_pair(r.y0, r.x0) > std::make_pair(s.y0, s.x0)) continue;
+                }
+                W.push_back(std::move(hl)); continue;
+              }
+            }
+            if (clip_hp(cell, cond, inexact).empty()) continue;
+            hl.push_back(cond);
+            W.push_back(std::move(hl));
+          }
+        std::vector<Poly> nxt;
+        for (const Poly& pc : cur)
+          for (const auto& hl : W) {
+            Poly x = pc;
+            for (auto& h : hl) { x = clip_hp(x, h, inexact); if (x.empty()) break; }
+            if (!x.empty()) nxt.push_back(std::move(x));
+          }
+        cur = std::move(nxt);
+        if (cur.empty()) break;
+      }
+      for (auto& pc : cur) parts.push_back(std::move(pc));
+    }
+    std::vector<std::vector<Pt>> loops = union_loops(parts);
+    std::sort(loops.begin(), loops.end(), loop_less);
+    out.push_back(std::move(loops));
+  }
+  if (inexact) throw std::runtime_error("territory vertex off the 1/2 dbu grid (q must be even)");
+  if (n_ties) *n_ties = ties;
+  return out;
+}
+
 // ------------------------------------------------------------------ mesher
 namespace {
 struct FKey {
@@ -711,40 +975,105 @@ std::vector<Pt> split_segment(const Mesher& M, const Pt& a, const Pt& b) {
 Mesh make_mesh(const Context& c, const Params& p) {
   Mesher M(p);
   const i64 q = p.q;
-  M.X0 = -c.R * q; M.X1 = (c.w + c.R) * q; M.Y0 = -c.R * q; M.Y1 = (c.h + c.R) * q;
-  M.init_grid();
+  const i64 WX0 = -c.R * q, WX1 = (c.w + c.R) * q, WY0 = -c.R * q, WY1 = (c.h + c.R) * q;
   auto onW = [&](const Pt& a, const Pt& b) {
-    return (a.x == b.x && (a.x == M.X0 || a.x == M.X1)) || (a.y == b.y && (a.y == M.Y0 || a.y == M.Y1));
+    return (a.x == b.x && (a.x == WX0 || a.x == WX1)) || (a.y == b.y && (a.y == WY0 || a.y == WY1));
   };
   // segments
-  struct Seg { Pt a, b; int left, right; uint8_t kind; };   // label: 1 material, 0 open, -1 none
+  struct Seg { Pt a, b; int left, right; uint8_t kind; bool fixed; std::vector<Pt> pts; };   // label: 1 material, 0 open, -1 none
   std::vector<Seg> segs;
-  std::set<std::pair<Pt, Pt>> loop_edges;
-  std::vector<Pt> on_boundary;
-  for (auto& L : c.loops)
+  std::vector<std::vector<Pt>> domain;
+  int n_ties = 0;
+  for (auto& L : c.loops)   // size field: every polygon edge that is not a window cut
     for (size_t i = 0; i < L.size(); ++i) {
       Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
-      bool w = onW(a, b);
-      segs.push_back({a, b, 1, w ? -1 : 0, uint8_t(w ? 3 : 1)});
-      if (!w) M.size_edges.push_back({a, b});
-      loop_edges.insert({std::min(a, b), std::max(a, b)});
-      if (a.x == M.X0 || a.x == M.X1 || a.y == M.Y0 || a.y == M.Y1) on_boundary.push_back(a);
+      if (!onW(a, b)) M.size_edges.push_back({a, b});
     }
-  Pt WC[4] = {{M.X0, M.Y0}, {M.X1, M.Y0}, {M.X1, M.Y1}, {M.X0, M.Y1}};
-  for (int s = 0; s < 4; ++s) {
-    Pt a = WC[s], b = WC[(s + 1) % 4];
-    std::vector<Pt> pts{a, b};
-    for (auto& v : on_boundary) if (orient(a, b, v) == 0 && on_seg(a, b, v) && !(v == a) && !(v == b)) pts.push_back(v);
-    std::sort(pts.begin(), pts.end(), [&](const Pt& u, const Pt& v) {
-      return Mesher::len2(a, u) < Mesher::len2(a, v);
-    });
-    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
-    for (size_t i = 0; i + 1 < pts.size(); ++i) {
-      Pt u = pts[i], v = pts[i + 1];
-      if (loop_edges.count({std::min(u, v), std::max(u, v)})) continue;
-      segs.push_back({u, v, 0, -1, 2});
+  if (p.territory) {
+    auto T = territories(c, p, &n_ties);
+    domain = T[0];
+    // breakpoints: every vertex of every territory computed here; the neighbour computes the same set on a
+    // shared border, so both split it at the same points
+    std::set<Pt> bp;
+    for (auto& terr : T) for (auto& L : terr) for (auto& v : L) bp.insert(v);
+    // L-inf distance from a doubled point to the target (2x mesh units), exact
+    int tcomp = -1, ncomp = 0;
+    std::vector<TRect> TR = material_rects(c, q, tcomp, ncomp);
+    auto M2 = [&](i64 x2, i64 y2) {
+      i64 best = INT64_MAX;
+      for (auto& r : TR) {
+        if (r.comp != tcomp) continue;
+        i64 gx = std::max<i64>({2 * r.x0 - x2, 0, x2 - 2 * r.x1}), gy = std::max<i64>({2 * r.y0 - y2, 0, y2 - 2 * r.y1});
+        best = std::min(best, std::max(gx, gy));
+      }
+      return best;
+    };
+    for (auto& L : domain)
+      for (size_t i = 0; i < L.size(); ++i) {
+        const Pt a = L[i], b = L[(i + 1) % L.size()];
+        std::vector<Pt> cut{a, b};
+        for (auto it = bp.lower_bound(std::min(a, b)); it != bp.end() && !(std::max(a, b) < *it); ++it)
+          if (orient(a, b, *it) == 0 && on_seg(a, b, *it) && !(*it == a) && !(*it == b)) cut.push_back(*it);
+        std::sort(cut.begin(), cut.end(), [&](const Pt& u, const Pt& v) { return Mesher::len2(a, u) < Mesher::len2(a, v); });
+        for (size_t k = 0; k + 1 < cut.size(); ++k) {
+          const Pt u = cut[k], v = cut[k + 1];
+          // canonical, direction- and frame-independent split: n from the length and the exact L-inf
+          // distance at the midpoint (equal for both neighbours on a shared border)
+          i64 m2 = M2(u.x + v.x, u.y + v.y);
+          double hb = std::min(p.hmax * q, p.hmin * q + p.grade * (double(m2) / 2.0));
+          i64 hbi = std::max<i64>(1, std::llround(hb));
+          i128 len2_ = i128(v.x - u.x) * (v.x - u.x) + i128(v.y - u.y) * (v.y - u.y);
+          i64 n = 1;
+          while (i128(n) * n * hbi * hbi < len2_) ++n;
+          Seg sg{u, v, 0, -1, 4, true, {}};
+          // exact point (u*(n-k) + v*k)/n rounded to the grid, halves to even: the same node from either end
+          // and in every frame (frames differ by D4 symmetries and translations by whole dbu = q units)
+          for (i64 k2 = 1; k2 < n; ++k2)
+            sg.pts.push_back({rdiv_even(i128(u.x) * (n - k2) + i128(v.x) * k2, n), rdiv_even(i128(u.y) * (n - k2) + i128(v.y) * k2, n)});
+          segs.push_back(std::move(sg));
+        }
+      }
+    for (size_t li = 0; li < c.loops.size(); ++li) {
+      if (!c.loop_target[li]) continue;
+      const auto& L = c.loops[li];
+      for (size_t i = 0; i < L.size(); ++i) {
+        Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
+        segs.push_back({a, b, 1, 0, 1, false, {}});
+      }
+    }
+    i64 x0 = INT64_MAX, y0 = INT64_MAX, x1 = INT64_MIN, y1 = INT64_MIN;
+    for (auto& L : domain) for (auto& v : L) { x0 = std::min(x0, v.x); y0 = std::min(y0, v.y); x1 = std::max(x1, v.x); y1 = std::max(y1, v.y); }
+    M.X0 = x0; M.X1 = x1; M.Y0 = y0; M.Y1 = y1;
+  } else {
+    M.X0 = WX0; M.X1 = WX1; M.Y0 = WY0; M.Y1 = WY1;
+    std::set<std::pair<Pt, Pt>> loop_edges;
+    std::vector<Pt> on_boundary;
+    for (auto& L : c.loops)
+      for (size_t i = 0; i < L.size(); ++i) {
+        Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
+        bool w = onW(a, b);
+        segs.push_back({a, b, 1, w ? -1 : 0, uint8_t(w ? 3 : 1), false, {}});
+        loop_edges.insert({std::min(a, b), std::max(a, b)});
+        if (a.x == WX0 || a.x == WX1 || a.y == WY0 || a.y == WY1) on_boundary.push_back(a);
+      }
+    Pt WC[4] = {{WX0, WY0}, {WX1, WY0}, {WX1, WY1}, {WX0, WY1}};
+    domain.push_back({WC[0], WC[1], WC[2], WC[3]});
+    for (int s = 0; s < 4; ++s) {
+      Pt a = WC[s], b = WC[(s + 1) % 4];
+      std::vector<Pt> pts{a, b};
+      for (auto& v : on_boundary) if (orient(a, b, v) == 0 && on_seg(a, b, v) && !(v == a) && !(v == b)) pts.push_back(v);
+      std::sort(pts.begin(), pts.end(), [&](const Pt& u, const Pt& v) {
+        return Mesher::len2(a, u) < Mesher::len2(a, v);
+      });
+      pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+      for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        Pt u = pts[i], v = pts[i + 1];
+        if (loop_edges.count({std::min(u, v), std::max(u, v)})) continue;
+        segs.push_back({u, v, 0, -1, 2, false, {}});
+      }
     }
   }
+  M.init_grid();
   // nodes and initial front
   std::map<Pt, int> vid;
   auto vnode = [&](const Pt& v, uint8_t k) {
@@ -754,7 +1083,8 @@ Mesh make_mesh(const Context& c, const Params& p) {
   };
   for (auto& s : segs) {
     std::vector<int> ids{vnode(s.a, s.kind)};
-    for (auto& v : split_segment(M, s.a, s.b)) ids.push_back(M.add_node(v, s.kind));
+    if (s.fixed) for (auto& v : s.pts) ids.push_back(vnode(v, s.kind));
+    else for (auto& v : split_segment(M, s.a, s.b)) ids.push_back(M.add_node(v, s.kind));
     ids.push_back(vnode(s.b, s.kind));
     for (size_t i = 0; i + 1 < ids.size(); ++i) {
       if (s.left >= 0) M.front_add(ids[i], ids[i + 1], uint8_t(s.left));
@@ -773,6 +1103,8 @@ Mesh make_mesh(const Context& c, const Params& p) {
   for (size_t i = 0; i < N; ++i) inv[order[i]] = int(i);
   Mesh out;
   out.q = p.q;
+  out.domain = domain;
+  out.n_ties = n_ties;
   out.n_front_steps = M.steps;
   out.nodes.resize(N); out.node_kind.resize(N);
   for (size_t i = 0; i < N; ++i) { out.nodes[i] = M.nodes[order[i]]; out.node_kind[i] = M.kind[order[i]]; }
@@ -786,9 +1118,10 @@ Mesh make_mesh(const Context& c, const Params& p) {
   std::sort(T.begin(), T.end());
   for (auto& [v, l] : T) { out.tris.push_back(v); out.tri_material.push_back(l); }
 
-  // ownership: within own_dist of the target and not closer to another shape
-  out.owned.assign(N, 0);
-  {
+  // ownership: territory mode -> every node of the territory; window mode -> within own_dist of the target
+  // and not closer to another shape
+  out.owned.assign(N, p.territory ? 1 : 0);
+  if (!p.territory) {
     std::vector<std::pair<Pt, Pt>> te, oe;
     for (size_t li = 0; li < c.loops.size(); ++li) {
       const auto& L = c.loops[li];
@@ -846,7 +1179,6 @@ std::vector<std::array<double, 2>> nodes_to_chip(const Context& c, const Mesh& m
 
 std::string check_mesh(const Context& c, const Mesh& m) {
   const i64 q = m.q;
-  const i64 X0 = -c.R * q, X1 = (c.w + c.R) * q, Y0 = -c.R * q, Y1 = (c.h + c.R) * q;
   i128 a_all = 0, a_mat = 0;
   std::map<std::pair<int, int>, int> dir;
   for (size_t t = 0; t < m.tris.size(); ++t) {
@@ -860,25 +1192,38 @@ std::string check_mesh(const Context& c, const Mesh& m) {
       if (dir.count(e)) return "directed edge used twice";
       dir[e] = 1;
     }
-    // label check: centroid (scaled by 3) inside material?
     i64 cx = m.nodes[T[0]].x + m.nodes[T[1]].x + m.nodes[T[2]].x, cy = m.nodes[T[0]].y + m.nodes[T[1]].y + m.nodes[T[2]].y;
     int w = winding(c.loops, nullptr, cx, cy, 3 * q);
     if ((w != 0) != (m.tri_material[t] != 0)) return "triangle " + std::to_string(t) + " material label wrong";
   }
+  // every unmatched edge must lie on the domain boundary, in the domain's direction
   for (auto& [e, v] : dir) {
     if (dir.count({e.second, e.first})) continue;
     const Pt &A = m.nodes[e.first], &B = m.nodes[e.second];
-    bool onb = (A.x == B.x && (A.x == X0 || A.x == X1)) || (A.y == B.y && (A.y == Y0 || A.y == Y1));
-    if (!onb) return "unmatched interior edge (hole or overlap)";
+    bool onb = false;
+    for (auto& L : m.domain)
+      for (size_t i = 0; i < L.size() && !onb; ++i) {
+        const Pt &u = L[i], &w = L[(i + 1) % L.size()];
+        if (orient(u, w, A) == 0 && orient(u, w, B) == 0 && on_seg(u, w, A) && on_seg(u, w, B)) {
+          i128 d = i128(w.x - u.x) * (B.x - A.x) + i128(w.y - u.y) * (B.y - A.y);
+          onb = d > 0;
+        }
+      }
+    if (!onb) return "unmatched edge off the domain boundary (hole or overlap)";
   }
-  i128 win2 = i128(X1 - X0) * (Y1 - Y0) * 2;
-  if (a_all != win2) return "triangle areas do not sum to the window area";
+  i128 dom2 = 0;
+  for (auto& L : m.domain)
+    for (size_t i = 0; i < L.size(); ++i) dom2 += i128(L[i].x) * L[(i + 1) % L.size()].y - i128(L[(i + 1) % L.size()].x) * L[i].y;
+  if (a_all != dom2) return "triangle areas do not sum to the domain area";
   i128 mat2 = 0;
-  for (auto& L : c.loops)
+  for (size_t li = 0; li < c.loops.size(); ++li) {
+    if (m.domain.size() && !c.loop_target[li] && dom2 != i128((c.w + 2 * c.R) * q) * ((c.h + 2 * c.R) * q) * 2) continue;
+    const auto& L = c.loops[li];
     for (size_t i = 0; i < L.size(); ++i) {
       const Pt &a = L[i], &b = L[(i + 1) % L.size()];
       mat2 += i128(a.x * q) * (b.y * q) - i128(b.x * q) * (a.y * q);
     }
+  }
   if (a_mat != mat2) return "material triangle area differs from polygon area";
   return "";
 }

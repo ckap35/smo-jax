@@ -9,7 +9,7 @@ Endpoints (all GET):
   /tile/<db>/<z>/<x>/<y>.png?layers=0,1   256 px tile; y counts from the bottom of the world square
   /api/query?db=0&x0=&y0=&x1=&y1=&layers=&limit=   polygons in a window (db units)
   /api/open?path=/abs/file.gds       open another GDS (builds its index on first use)
-  /api/mesh?db=0&layer=0&x0=&y0=&x1=&y1=&halo=100&fold=0&max=400
+  /api/mesh?db=0&layer=0&x0=&y0=&x1=&y1=&halo=200&fold=0&terr=1&max=400
                                      hash + mesh every polygon of one layer whose bbox centre is in the
                                      window; one mesh per hash (cached), the rest stamped. Returns each
                                      distinct mesh once (canonical frame) plus every target's placement.
@@ -23,6 +23,8 @@ import threading
 import time
 import traceback
 import zlib
+
+import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,7 +71,7 @@ class TileCache:
 class App:
     def __init__(self):
         self.layouts, self.lock, self.cache = [], threading.Lock(), TileCache()
-        self.meshes = OrderedDict()            # (db, hash, halo, fold) -> canonical mesh (JSON-ready)
+        self.meshes = OrderedDict()            # (db, hash, halo, fold, territory) -> canonical mesh (JSON-ready)
         self.pool = ThreadPoolExecutor(max_workers=max(1, os.cpu_count() or 1))
 
     def open(self, path):
@@ -194,7 +196,8 @@ class Handler(BaseHTTPRequestHandler):
         db = int(q.get("db", 0))
         L = APP.layouts[db]
         layer = int(q.get("layer", 0))
-        halo, fold = int(q.get("halo", 100)), q.get("fold", "0") == "1"
+        halo, fold = int(q.get("halo", 200)), q.get("fold", "0") == "1"
+        terr = q.get("terr", "1") == "1"
         mx = int(q.get("max", 400))
         x0, y0, x1, y1 = (int(float(q[k])) for k in ("x0", "y0", "x1", "y1"))
         t0 = time.perf_counter()
@@ -207,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
                 targets.append(int(i))
         if len(targets) > mx:
             return self.send(200, {"error": f"{len(targets):,} targets on this layer in view; zoom in to at most {mx:,}", "n_targets": len(targets)})
-        params = {"halo": halo, "fold_orient": fold}
+        params = {"halo": halo, "fold_orient": fold, "territory": terr}
         def ctx(i):
             try:
                 return bmesh.context_target(L, i, **params)
@@ -221,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
         first = {}
         for i, c in zip(targets, ctxs):
             first.setdefault(c["hash"], i)
-        todo = [(h, i) for h, i in first.items() if (db, h, halo, fold) not in APP.meshes]
+        todo = [(h, i) for h, i in first.items() if (db, h, halo, fold, terr) not in APP.meshes]
 
         def build(hi):
             h, i = hi
@@ -229,9 +232,10 @@ class Handler(BaseHTTPRequestHandler):
             return h, {"hash": h, "fingerprint": m["fingerprint"], "q": m["q"], "check": m["check"],
                        "nodes": m["nodes"].ravel().tolist(), "tris": m["tris"].ravel().tolist(),
                        "mat": m["tri_material"].tolist(), "owned": m["owned"].tolist(),
-                       "min_angle": round(m["min_angle_deg"], 2), "built_from": int(i)}
+                       "min_angle": round(m["min_angle_deg"], 2), "built_from": int(i),
+                       "domain": [np.asarray(d).ravel().tolist() for d in m["domain"]] if terr else []}
         for h, m in APP.pool.map(build, todo):
-            APP.meshes[(db, h, halo, fold)] = m
+            APP.meshes[(db, h, halo, fold, terr)] = m
         while len(APP.meshes) > 20000:
             APP.meshes.popitem(last=False)
         t2 = time.perf_counter()
@@ -246,12 +250,12 @@ class Handler(BaseHTTPRequestHandler):
             counts[t["m"]] = counts.get(t["m"], 0) + 1
         meshes = []
         for h in order:
-            m = dict(APP.meshes[(db, h, halo, fold)])
+            m = dict(APP.meshes[(db, h, halo, fold, terr)])
             m["members"] = counts[hid[h]]
             meshes.append(m)
         self.send(200, {"targets": out_t, "meshes": meshes, "n_targets": len(targets), "n_hashes": len(order),
                         "n_built": len(todo), "t_hash_ms": (t1 - t0) * 1e3, "t_mesh_ms": (t2 - t1) * 1e3,
-                        "halo": halo, "fold": fold, "layer": layer, "n_skipped": len(errors),
+                        "halo": halo, "fold": fold, "territory": terr, "layer": layer, "n_skipped": len(errors),
                         "skip_reason": errors[0][1] if errors else ""})
 
 

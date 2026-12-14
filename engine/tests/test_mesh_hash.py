@@ -14,7 +14,10 @@ with a single polygon moved by 1 nm. Loads it through the layout database (bbo.o
   E  with fold_orient=True, checks rotated/mirrored copies share the hash of the original and that
      their mesh in chip coordinates is exactly the original mesh, rotated/mirrored;
   F  checks the 1 nm perturbation changes the hash (and mesh) of exactly the targets whose window
-     sees the moved polygon, and of no others.
+     sees the moved polygon, and of no others;
+  G  puts every target's mesh on the chip and checks that together they form one mesh: no directed
+     edge appears twice, every edge between two territories is matched by the neighbour's mesh, and
+     the triangle area equals the area of the union of the territories (no overlap, no gap).
 
 Run:  python tests/test_mesh_hash.py [out_dir]     (needs the built bbo package on sys.path)
 """
@@ -32,7 +35,7 @@ import bbo  # noqa: E402
 import bbo.mesh as bm  # noqa: E402
 from bbo.synth import W, read_glp, RAW_DIR  # noqa: E402
 
-HALO = 100
+HALO = 200          # territory mode needs halo >= 2 * own_dist (80 nm)
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/bbo-mesh-test"
 os.makedirs(OUT, exist_ok=True)
 fails = []
@@ -106,7 +109,9 @@ check(len(bad) == 0, f"A: {len(multi)} classes with 2+ members ({int(sizes[multi
 fp = {}
 for i in range(len(cls)):
     fp.setdefault((A["f0"][i], A["f1"][i]), set()).add((A["h0"][i], A["h1"][i]))
-check(all(len(v) == 1 for v in fp.values()), "A: different hashes -> different meshes (no two classes share a fingerprint)")
+shared = sum(1 for v in fp.values() if len(v) > 1)
+print(f"   {len(fp)} distinct meshes for {n_cls} hashes: {shared} meshes serve 2+ hashes (windows that differ only where the "
+      "territory and size field do not look; a hash is a sufficient condition for an equal mesh, not a necessary one)")
 
 # ------------------------------------------------------------------ B: node-for-node comparison
 nb_ok, nb_pairs, nodes_total = True, 0, 0
@@ -216,7 +221,7 @@ print(f"   without fold_orient, {no_fold_diff}/{tot} of those targets get a diff
 # ------------------------------------------------------------------ F: 1 nm perturbation
 moved = np.array(clips[0][PERT_POLY]) + PERT_AT + (1, 0)
 mlo, mhi = moved.min(0), moved.max(0)
-changed_ok, kept_ok, n_changed, n_kept = True, True, 0, 0
+changed_ok, kept_ok, n_changed, n_kept, n_mesh_changed, own_changed = True, True, 0, 0, 0, False
 for pi_, p in enumerate(clips[0]):
     q = np.array(p) + PERT_AT + ((1, 0) if pi_ == PERT_POLY else (0, 0))
     r = np.array(p) + REF_AT
@@ -228,10 +233,57 @@ for pi_, p in enumerate(clips[0]):
     same_h = A["h0"][a] == A["h0"][b] and A["h1"][a] == A["h1"][b]
     same_f = A["f0"][a] == A["f0"][b] and A["f1"][a] == A["f1"][b]
     if sees:
-        n_changed += 1; changed_ok &= (not same_h) and (not same_f)
+        n_changed += 1; changed_ok &= not same_h; n_mesh_changed += not same_f
+        if pi_ == PERT_POLY:
+            own_changed = not same_f
     else:
         n_kept += 1; kept_ok &= same_h and same_f
-check(changed_ok and kept_ok, f"F: moving one polygon by 1 nm changes hash and mesh of the {n_changed} targets whose window sees it, and of none of the other {n_kept}")
+check(changed_ok and kept_ok, f"F: moving one polygon by 1 nm changes the hash of the {n_changed} targets whose window sees it, and neither hash nor mesh of the other {n_kept}")
+check(own_changed, f"F: the moved polygon's own mesh changes; {n_mesh_changed} of the {n_changed} targets that see it get a different mesh (the rest only see it beyond their territory)")
+
+
+# ------------------------------------------------------------------ G: one conforming mesh over the chip
+import collections  # noqa: E402
+E = collections.Counter()
+tri_area2, doms, n_tri = 0, [], 0
+ties = 0
+for k in range(len(A["target"])):
+    m = bm.mesh_target(L, A["target"][k], halo=HALO)
+    ties += m["n_ties"]
+    q = m["q"]
+    X = np.rint(m["nodes_chip"] * q).astype(np.int64)        # exact: chip coordinates on the 1/q grid
+    T = m["tris"]
+    p0, p1, p2 = X[T[:, 0]], X[T[:, 1]], X[T[:, 2]]
+    tri_area2 += int(np.sum((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])))
+    n_tri += len(T)
+    for a, b in ((p0, p1), (p1, p2), (p2, p0)):
+        for e in zip(map(tuple, a), map(tuple, b)):
+            E[e] += 1
+    # territory outline in chip coordinates (same transform as the nodes)
+    inv = [0, 3, 2, 1, 4, 5, 6, 7][m["orient"]]
+    for Lp in m["domain"]:
+        pts = []
+        for x, y in Lp:
+            x, y = x + m["shift"][0] * q, y + m["shift"][1] * q
+            xx, yy = {0: (x, y), 1: (-y, x), 2: (-x, -y), 3: (y, -x)}[inv & 3]
+            if inv >= 4:
+                xx = -xx
+            pts.append((m["anchor"][0] * q + xx, m["anchor"][1] * q + yy))
+        doms.append(pts)
+dup = sum(1 for v in E.values() if v > 1)
+unmatched = [e for e in E if (e[1], e[0]) not in E]
+check(dup == 0, f"G: {n_tri:,} triangles from {len(A['target'])} target meshes placed on the chip: no directed edge appears twice (no overlapping triangles along any border)")
+check(ties == 0, f"G: no exact ties while building territories ({ties})")
+try:
+    import shapely.geometry as sgeo
+    import shapely.ops as sops
+    U = sops.unary_union([sgeo.Polygon(d) for d in doms])
+    bnd = U.boundary
+    off_b = [e for e in unmatched if bnd.distance(sgeo.Point((e[0][0] + e[1][0]) / 2, (e[0][1] + e[1][1]) / 2)) > 1e-9]
+    check(len(off_b) == 0, f"G: every border between two targets is matched edge for edge by the neighbour ({len(unmatched):,} unmatched edges, all on the outer edge of the meshed area)")
+    check(abs(U.area * 2 - tri_area2) < 1e-6, f"G: triangle area = area of the union of all territories ({tri_area2 / 2 / 16:,.0f} nm2): no overlap and no gap")
+except ImportError:
+    print("SKIP G: shapely not installed (pip install shapely) for the union-area and outer-edge checks")
 
 # ------------------------------------------------------------------ summary
 summary = {

@@ -10,17 +10,26 @@ anchored at the target's lower-left corner), on an integer grid of 1/q dbu with 
 a fixed front order and canonical node numbering. Two targets with the same context hash therefore
 get the same mesh, node for node, wherever they are on the chip and whichever thread builds them.
 
-Mesh dict keys: hash, orient, anchor, shift, R, w, h, loops, q, nodes (canonical frame, int, units
-1/q dbu), tris (CCW), tri_material, node_kind (bit0 polygon edge, bit1 window edge), owned,
-nodes_chip (float dbu), fingerprint (128-bit hash of the mesh), min_angle_deg, check ('' = passed
-the exact checks: positive triangles, conforming edges, areas equal the window and material areas).
+Territory mode (default): the target meshes only its territory, the points closer to it than to any
+other polygon (L-inf distance first, Euclidean order to break ties) and at most own_dist away. Borders
+between territories lie on lines x = k/2, y = k/2, x +- y = k (dbu), so they are exact on the grid.
+Both neighbours compute a shared border from the same exact geometry and split it with the same
+canonical rule (piece count from length and distance, points rounded half to even), so the meshes of
+neighbouring targets join edge for edge into one mesh with no overlap and no gap. Needs
+halo >= 2 * own_dist. territory=False gives the old mode: each target meshes its whole window alone.
 
-Parameters (keyword arguments, dbu): halo=100, fold_orient=False, q=4, hmin=14, hmax=42, grade=0.3,
-own_dist=80, smooth_iters=6.
+Mesh dict keys: hash, orient, anchor, shift, R, w, h, loops, q, nodes (canonical frame, int, units
+1/q dbu), tris (CCW), tri_material, node_kind (bit0 polygon edge, bit1 window edge, bit2 territory border), owned,
+nodes_chip (float dbu), fingerprint (128-bit hash of the mesh), min_angle_deg, n_ties, domain (loops
+of the meshed region, mesh units), check ('' = passed the exact checks: positive triangles,
+conforming edges, triangle areas equal the domain and material areas).
+
+Parameters (keyword arguments, dbu): halo=200, fold_orient=False, q=4, hmin=14, hmax=42, grade=0.3,
+own_dist=80, territory=True, smooth_iters=6.
 """
 from . import _core
 
-__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "context_target", "mesh_layout"]
+__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "context_target", "territories_target", "mesh_layout"]
 
 
 def _db(layout):
@@ -45,6 +54,12 @@ def mesh_target(layout, poly_index, **params):
 def context_target(layout, poly_index, **params):
     """Context hash and placement only (hash, orient, anchor, shift, w, h, R); no mesh."""
     return _core.context_target(_db(layout), int(poly_index), params)
+
+
+def territories_target(layout, poly_index, **params):
+    """Territories (regions) of the target and of its neighbours as seen from its window: a list, target
+    first, of lists of loops (k x 2 int arrays, mesh units in the standard frame, as mesh_target's domain)."""
+    return _core.territories_target(_db(layout), int(poly_index), params)
 
 
 def mesh_layout(layout, layer=0, threads=1, reuse=True, seed=0, max_targets=-1, **params):

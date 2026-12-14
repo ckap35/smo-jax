@@ -59,13 +59,15 @@
   <aside>
     <div class="card" id="meshCard">
       <h2>Mask mesh (test)</h2>
-      <div class="small">Meshes every polygon of the chosen layer whose centre is in view. Equal context hashes share one mesh: it is built once and stamped on every copy. Colour = hash class. Click a shape to inspect it.</div>
+      <div class="small">Meshes every polygon of the chosen layer whose centre is in view. Each polygon meshes its own region (points nearer to it than to any other polygon, up to 80 nm); neighbours put identical nodes on shared borders, so the meshes join into one. Equal context hashes share one mesh: it is built once and stamped on every copy. Colour = hash class. Click a shape to inspect it.</div>
       <div class="kv" style="margin-top:6px; align-items:center">
         <div>Layer</div><div><select id="mLayer"></select></div>
-        <div>Halo (db units)</div><div><input id="mHalo" type="number" value="100" min="10" max="2000" style="width:70px"></div>
+        <div>Halo (db units)</div><div><input id="mHalo" type="number" value="200" min="10" max="2000" style="width:70px"></div>
       </div>
       <label class="chk"><input type="checkbox" id="mFold"> fold rotations and mirrors into one hash</label>
-      <label class="chk"><input type="checkbox" id="mFull"> draw full windows (not only owned triangles)</label>
+      <label class="chk"><input type="checkbox" id="mIndep"> old mode: each target meshes its window alone (meshes overlap)</label>
+      <label class="chk"><input type="checkbox" id="mFull"> old mode: draw full windows (not only owned triangles)</label>
+      <label class="chk"><input type="checkbox" id="mDom" checked> outline each target's region</label>
       <label class="chk"><input type="checkbox" id="mAuto"> re-mesh after each pan or zoom</label>
       <div style="display:flex; gap:6px; margin:6px 0">
         <button id="mGo" class="btn">Mesh targets in view</button><button id="mClr" class="btn ghost">Clear</button>
@@ -362,10 +364,10 @@ async function runMesh() {
   if (!info || meshBusy) return;
   meshBusy = true; $("mGo").disabled = true; $("mGo").textContent = "Meshing…";
   const [ax, ay] = toWorld(0, H), [bx, by] = toWorld(W, 0);
-  const layer = +$("mLayer").value, halo = +$("mHalo").value || 100, fold = $("mFold").checked ? 1 : 0;
+  const layer = +$("mLayer").value, halo = +$("mHalo").value || 200, fold = $("mFold").checked ? 1 : 0, terr = $("mIndep").checked ? 0 : 1;
   try {
     const t = performance.now();
-    const j = await api(`/api/mesh?db=${dbId}&layer=${layer}&x0=${Math.floor(ax)}&y0=${Math.floor(ay)}&x1=${Math.ceil(bx)}&y1=${Math.ceil(by)}&halo=${halo}&fold=${fold}&max=400`);
+    const j = await api(`/api/mesh?db=${dbId}&layer=${layer}&x0=${Math.floor(ax)}&y0=${Math.floor(ay)}&x1=${Math.ceil(bx)}&y1=${Math.ceil(by)}&halo=${halo}&fold=${fold}&terr=${terr}&max=400`);
     if (j.error) { showErr(j.error); meshRes = null; $("mStats").innerHTML = `<div>Targets in view</div><div>${fmt(j.n_targets)}</div>`; return; }
     showErr("");
     // place every target's mesh in chip coordinates: chip = anchor + T^-1(nodes/q + shift)
@@ -377,6 +379,14 @@ async function runMesh() {
         P[2 * i] = tg.anchor[0] + u / q; P[2 * i + 1] = tg.anchor[1] + v / q;
       }
       tg.P = P;
+      tg.D = (m.domain || []).map(L => {   // region outline, same transform as the nodes
+        const o = new Float64Array(L.length);
+        for (let i = 0; i < L.length; i += 2) {
+          const [u, v] = orientApply(inv, L[i] + tg.shift[0] * q, L[i + 1] + tg.shift[1] * q);
+          o[i] = tg.anchor[0] + u / q; o[i + 1] = tg.anchor[1] + v / q;
+        }
+        return o;
+      });
     }
     j.ms_total = performance.now() - t;
     meshRes = j; meshSel = -1;
@@ -412,6 +422,14 @@ function drawMesh() {
       }
       ctx.fillStyle = sel ? "rgba(255,255,255,.28)" : classColor(tg.m, 0.18); ctx.fill(fill);
       ctx.strokeStyle = sel ? "#ffffff" : classColor(tg.m, 0.9); ctx.lineWidth = sel ? lw * 1.4 : lw; ctx.stroke(edge);
+      if ($("mDom").checked && tg.D.length) {
+        const dp = new Path2D();
+        for (const o of tg.D) {
+          for (let i = 0; i < o.length; i += 2) { const [x, y] = toScreen(o[i], o[i + 1]); if (i) dp.lineTo(x, y); else dp.moveTo(x, y); }
+          dp.closePath();
+        }
+        ctx.strokeStyle = sel ? "#ffffff" : "rgba(242,193,78,.95)"; ctx.lineWidth = Math.max(1.2, lw * 2.2); ctx.stroke(dp);
+      }
       if (sel) {
         const [px, py] = toScreen(tg.anchor[0], tg.anchor[1]);
         ctx.fillStyle = "#f28f6b"; ctx.beginPath(); ctx.arc(px, py, 4, 0, 2 * Math.PI); ctx.fill();
@@ -446,6 +464,8 @@ function pickMesh(sx, sy) {
 $("mGo").onclick = runMesh;
 $("mClr").onclick = () => { meshRes = null; meshSel = -1; $("mStats").innerHTML = ""; $("mSel").innerHTML = ""; dirty = true; };
 $("mFull").onchange = () => { dirty = true; };
+$("mDom").onchange = () => { dirty = true; };
+$("mIndep").onchange = () => { $("mHalo").value = $("mIndep").checked ? 100 : 200; };
 let meshTimer = null;
 function autoMesh() { if (!$("mAuto").checked) return; clearTimeout(meshTimer); meshTimer = setTimeout(runMesh, 400); }
 
