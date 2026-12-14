@@ -98,7 +98,7 @@ polygon moved 1 nm, then checks (all pass, 2026-12-14, 4-core Linux, territory m
 
 - 393 targets, every one meshed independently: all 58 classes with 2+ members (341 targets, members in up to 4 different leaf tiles) have one mesh fingerprint each. (106 distinct meshes for 110 hashes: a few windows differ only where the region does not look.)
 - Node-for-node comparison of a member pair in each of the 58 classes: identical canonical nodes, triangles and flags; chip coordinates differ by exactly the translation.
-- Same hashes, classes and fingerprints with 1, 3, 4 and 8 threads and shuffled work orders, and in reuse mode (110 meshes, the rest stamped).
+- Same hashes, classes and fingerprints with 1, 3, 4 and 8 threads and shuffled work orders, and in reuse mode (110 meshes, the rest stamped). Same hashes and mesh fingerprints for all 393 targets with gcc 13 -O3 and clang 18 -O3 -march=native.
 - Exact checks on all 110 class meshes: positive triangles, conforming edges, triangle areas sum exactly to the region and polygon areas.
 - `fold_orient=True`: the 59 targets of the rotated/mirrored copies share the original's hash, and their chip meshes are exactly the original mesh rotated/mirrored.
 - A 1 nm move of one polygon changes the hash of the 7 targets whose window sees it (5 of their meshes change) and neither hash nor mesh of the other 3.
