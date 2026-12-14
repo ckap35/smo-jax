@@ -12,8 +12,10 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
 find_package(nanobind CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
-nanobind_add_module(_core NB_STATIC cpp/bindings.cpp cpp/bbo_core.cpp)
+nanobind_add_module(_core NB_STATIC cpp/bindings.cpp cpp/bbo_core.cpp cpp/mesh.cpp)
 target_compile_options(_core PRIVATE -O3)
+# mesh.cpp: no fused multiply-add and no fast-math, so the size field rounds the same on every machine
+set_source_files_properties(cpp/mesh.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 target_link_libraries(_core PRIVATE Threads::Threads)
 if(SKBUILD)
   install(TARGETS _core LIBRARY DESTINATION bbo COMPONENT python)

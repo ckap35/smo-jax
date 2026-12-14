@@ -8,6 +8,9 @@
 #include <cstring>
 
 #include "bbo_core.hpp"
+#include "mesh.hpp"
+
+#include <nanobind/stl/array.h>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -18,6 +21,85 @@ static std::vector<uint8_t> mask_from(const bbo::Database& db, nb::handle layers
   on.assign(db.header().n_layers, 0);
   for (nb::handle h : layers) { int i = nb::cast<int>(h); if (i >= 0 && i < int(on.size())) on[i] = 1; }
   return on;
+}
+
+
+namespace bm = bbo::mesh;
+
+static bm::Params params_from(nb::dict d) {
+  bm::Params p;
+  for (auto [k, v] : d) {
+    std::string key = nb::cast<std::string>(k);
+    if (key == "halo") p.halo = nb::cast<int64_t>(v);
+    else if (key == "fold_orient") p.fold_orient = nb::cast<bool>(v);
+    else if (key == "q") p.q = nb::cast<int>(v);
+    else if (key == "hmin") p.hmin = nb::cast<double>(v);
+    else if (key == "hmax") p.hmax = nb::cast<double>(v);
+    else if (key == "grade") p.grade = nb::cast<double>(v);
+    else if (key == "own_dist") p.own_dist = nb::cast<double>(v);
+    else if (key == "smooth_iters") p.smooth_iters = nb::cast<int>(v);
+    else throw nb::value_error(("unknown mesh parameter: " + key).c_str());
+  }
+  return p;
+}
+
+template <class T> static nb::ndarray<nb::numpy, T> np_vec(const std::vector<T>& v) {
+  T* buf = new T[v.size() ? v.size() : 1];
+  std::copy(v.begin(), v.end(), buf);
+  nb::capsule own(buf, [](void* q) noexcept { delete[] static_cast<T*>(q); });
+  return nb::ndarray<nb::numpy, T>(buf, {v.size()}, own);
+}
+template <class T> static nb::ndarray<nb::numpy, T> np_mat(const std::vector<T>& v, size_t cols) {
+  T* buf = new T[v.size() ? v.size() : 1];
+  std::copy(v.begin(), v.end(), buf);
+  nb::capsule own(buf, [](void* q) noexcept { delete[] static_cast<T*>(q); });
+  return nb::ndarray<nb::numpy, T>(buf, {v.size() / cols, cols}, own);
+}
+static std::string hex128(const uint64_t h[2]) {
+  char s[40]; std::snprintf(s, sizeof s, "%016llx%016llx", (unsigned long long)h[0], (unsigned long long)h[1]); return s;
+}
+
+static nb::dict context_dict(const bm::Context& c) {
+  nb::dict d;
+  d["hash"] = hex128(c.hash); d["orient"] = c.orient;
+  d["anchor"] = nb::make_tuple(c.ax, c.ay); d["shift"] = nb::make_tuple(c.sx, c.sy);
+  d["R"] = c.R; d["w"] = c.w; d["h"] = c.h;
+  nb::list L;
+  for (size_t i = 0; i < c.loops.size(); ++i) {
+    std::vector<int64_t> xy;
+    for (auto& v : c.loops[i]) { xy.push_back(v.x); xy.push_back(v.y); }
+    L.append(nb::make_tuple(np_mat(xy, 2), bool(c.loop_target[i])));
+  }
+  d["loops"] = L;
+  d["words"] = np_vec(c.words);
+  return d;
+}
+static nb::dict mesh_dict(const bm::Context& c, const bm::Mesh& m) {
+  nb::dict d = context_dict(c);
+  std::vector<int64_t> xy; std::vector<int32_t> tr; std::vector<double> chip;
+  for (auto& v : m.nodes) { xy.push_back(v.x); xy.push_back(v.y); }
+  for (auto& t : m.tris) for (int k = 0; k < 3; ++k) tr.push_back(t[k]);
+  for (auto& v : bm::nodes_to_chip(c, m)) { chip.push_back(v[0]); chip.push_back(v[1]); }
+  d["q"] = m.q;
+  d["nodes"] = np_mat(xy, 2); d["tris"] = np_mat(tr, 3);
+  d["tri_material"] = np_vec(m.tri_material); d["node_kind"] = np_vec(m.node_kind); d["owned"] = np_vec(m.owned);
+  d["nodes_chip"] = np_mat(chip, 2);
+  d["fingerprint"] = hex128(m.fingerprint);
+  d["min_angle_deg"] = m.min_angle_deg; d["front_steps"] = m.n_front_steps;
+  d["check"] = bm::check_mesh(c, m);
+  return d;
+}
+static std::vector<bm::Ring> rings_from(nb::list polys) {
+  std::vector<bm::Ring> out;
+  for (nb::handle h : polys) {
+    bm::Ring r;
+    for (nb::handle pt : h) {
+      nb::sequence s = nb::borrow<nb::sequence>(pt);
+      r.push_back({nb::cast<int32_t>(s[0]), nb::cast<int32_t>(s[1])});
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
 }
 
 NB_MODULE(_core, m) {
@@ -83,4 +165,35 @@ NB_MODULE(_core, m) {
 
   m.def("morton", &bbo::morton);
   m.def("quadkey", &bbo::quadkey_string, "level"_a, "x"_a, "y"_a);
+  // ---- meshing (guide Part 17: same hash, same mesh)
+  m.def("context_polys", [](nb::list polys, size_t target, nb::dict params) {
+      auto P = rings_from(polys); auto p = params_from(params);
+      return context_dict(bm::make_context(P, target, p));
+    }, "polys"_a, "target"_a, "params"_a = nb::dict());
+  m.def("mesh_polys", [](nb::list polys, size_t target, nb::dict params) {
+      auto P = rings_from(polys); auto p = params_from(params);
+      bm::Context c; bm::Mesh me;
+      { nb::gil_scoped_release r; c = bm::make_context(P, target, p); me = bm::make_mesh(c, p); }
+      return mesh_dict(c, me);
+    }, "polys"_a, "target"_a, "params"_a = nb::dict());
+  m.def("mesh_target", [](const bbo::Database& db, uint64_t target, nb::dict params) {
+      auto p = params_from(params);
+      bm::Context c; bm::Mesh me;
+      { nb::gil_scoped_release r; size_t tp = 0; auto P = bm::window_polys(db, target, p, &tp);
+        c = bm::make_context(P, tp, p); me = bm::make_mesh(c, p); }
+      return mesh_dict(c, me);
+    }, "db"_a, "target"_a, "params"_a = nb::dict());
+  m.def("mesh_layout", [](const bbo::Database& db, int layer, nb::dict params, int threads, bool reuse, uint64_t seed, int64_t max_targets) {
+      auto p = params_from(params);
+      bm::LayoutResult R;
+      { nb::gil_scoped_release r; R = bm::mesh_layout(db, layer, p, threads, reuse, seed, max_targets); }
+      nb::dict d;
+      d["target"] = np_vec(R.target); d["h0"] = np_vec(R.h0); d["h1"] = np_vec(R.h1);
+      d["cls"] = np_vec(R.cls); d["rep"] = np_vec(R.rep); d["orient"] = np_vec(R.orient);
+      d["ax"] = np_vec(R.ax); d["ay"] = np_vec(R.ay); d["sx"] = np_vec(R.sx); d["sy"] = np_vec(R.sy);
+      d["f0"] = np_vec(R.f0); d["f1"] = np_vec(R.f1); d["n_nodes"] = np_vec(R.n_nodes); d["n_tris"] = np_vec(R.n_tris);
+      d["meshed"] = np_vec(R.meshed); d["n_classes"] = R.n_classes;
+      d["t_context"] = R.t_context; d["t_mesh"] = R.t_mesh; d["error"] = R.first_error;
+      return d;
+    }, "db"_a, "layer"_a, "params"_a = nb::dict(), "threads"_a = 1, "reuse"_a = true, "seed"_a = 0, "max_targets"_a = -1);
 }

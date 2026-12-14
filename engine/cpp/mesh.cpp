@@ -1,0 +1,1005 @@
+// mesh.cpp: context hashing + deterministic advancing-front meshing. See mesh.hpp.
+//
+// Determinism rules (guide Part 17):
+//  * Everything is built from the standard form only; chip coordinates never enter the mesher.
+//  * Node coordinates are integers on a 1/q dbu grid; every geometric decision (orientation,
+//    crossing, wedge, inside) uses exact integer arithmetic (__int128 where needed).
+//  * Floating point is used only for the size field and the ideal apex, both rounded to the grid;
+//    they use IEEE +,-,*,/,sqrt only (correctly rounded, so identical on every machine) and the
+//    library is compiled with -ffp-contract=off (no fused multiply-add) and without fast-math.
+//  * Front order: shortest edge first, ties by node numbers; candidates sorted by exact distance,
+//    ties by node number. Node numbers come from the run itself, which is deterministic.
+//  * Output nodes renumbered canonically (sorted by y, then x), triangles rotated/sorted.
+#include "mesh.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <set>
+#include <thread>
+#include <unordered_map>
+
+#include "bbo_core.hpp"
+
+namespace bbo {
+namespace mesh {
+
+using i128 = __int128;
+
+// ------------------------------------------------------------------ hashing
+static inline uint64_t rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+static inline uint64_t fmix64(uint64_t k) {
+  k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+  return k;
+}
+void murmur3_128(const void* key, size_t len, uint64_t seed, uint64_t out[2]) {
+  const uint8_t* data = static_cast<const uint8_t*>(key);
+  const size_t nblocks = len / 16;
+  uint64_t h1 = seed, h2 = seed;
+  const uint64_t c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
+  for (size_t i = 0; i < nblocks; i++) {
+    uint64_t k1, k2;
+    std::memcpy(&k1, data + 16 * i, 8); std::memcpy(&k2, data + 16 * i + 8, 8);  // little endian hosts
+    k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+    h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729;
+    k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+    h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5;
+  }
+  const uint8_t* tail = data + nblocks * 16;
+  uint64_t k1 = 0, k2 = 0;
+  switch (len & 15) {
+    case 15: k2 ^= uint64_t(tail[14]) << 48; [[fallthrough]];
+    case 14: k2 ^= uint64_t(tail[13]) << 40; [[fallthrough]];
+    case 13: k2 ^= uint64_t(tail[12]) << 32; [[fallthrough]];
+    case 12: k2 ^= uint64_t(tail[11]) << 24; [[fallthrough]];
+    case 11: k2 ^= uint64_t(tail[10]) << 16; [[fallthrough]];
+    case 10: k2 ^= uint64_t(tail[9]) << 8; [[fallthrough]];
+    case 9: k2 ^= uint64_t(tail[8]); k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2; [[fallthrough]];
+    case 8: k1 ^= uint64_t(tail[7]) << 56; [[fallthrough]];
+    case 7: k1 ^= uint64_t(tail[6]) << 48; [[fallthrough]];
+    case 6: k1 ^= uint64_t(tail[5]) << 40; [[fallthrough]];
+    case 5: k1 ^= uint64_t(tail[4]) << 32; [[fallthrough]];
+    case 4: k1 ^= uint64_t(tail[3]) << 24; [[fallthrough]];
+    case 3: k1 ^= uint64_t(tail[2]) << 16; [[fallthrough]];
+    case 2: k1 ^= uint64_t(tail[1]) << 8; [[fallthrough]];
+    case 1: k1 ^= uint64_t(tail[0]); k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+  }
+  h1 ^= uint64_t(len); h2 ^= uint64_t(len);
+  h1 += h2; h2 += h1;
+  h1 = fmix64(h1); h2 = fmix64(h2);
+  h1 += h2; h2 += h1;
+  out[0] = h1; out[1] = h2;
+}
+
+// ------------------------------------------------------------------ orientation (D4 group)
+void apply_orient(int k, i64& x, i64& y) {
+  i64 a = x, b = y;
+  switch (k & 3) {
+    case 0: x = a; y = b; break;
+    case 1: x = -b; y = a; break;
+    case 2: x = -a; y = -b; break;
+    case 3: x = b; y = -a; break;
+  }
+  if (k >= 4) x = -x;
+}
+int inverse_orient(int k) {
+  for (int j = 0; j < 8; ++j) {
+    i64 x = 1, y = 2; apply_orient(k, x, y); apply_orient(j, x, y);
+    if (x == 1 && y == 2) return j;
+  }
+  return 0;
+}
+
+// ------------------------------------------------------------------ context
+static void canonical_loop(std::vector<Pt>& L) {
+  // drop collinear points (both directions), then start at the lowest, then leftmost point
+  bool changed = true;
+  while (changed && L.size() > 3) {
+    changed = false;
+    for (size_t i = 0; i < L.size(); ++i) {
+      const Pt& a = L[(i + L.size() - 1) % L.size()];
+      const Pt& b = L[i];
+      const Pt& c = L[(i + 1) % L.size()];
+      i128 cr = i128(b.x - a.x) * (c.y - b.y) - i128(b.y - a.y) * (c.x - b.x);
+      if (cr == 0 || b == a) { L.erase(L.begin() + i); changed = true; break; }
+    }
+  }
+  size_t s = size_t(std::min_element(L.begin(), L.end()) - L.begin());
+  std::rotate(L.begin(), L.begin() + s, L.end());
+}
+
+static bool loop_less(const std::vector<Pt>& a, const std::vector<Pt>& b) {
+  if (!(a[0] == b[0])) return a[0] < b[0];
+  if (a.size() != b.size()) return a.size() < b.size();
+  for (size_t i = 0; i < a.size(); ++i)
+    if (!(a[i] == b[i])) return a[i] < b[i];
+  return false;
+}
+
+Context make_context(const std::vector<Ring>& polys_in, size_t t, const Params& p) {
+  if (t >= polys_in.size()) throw std::runtime_error("target index out of range");
+  // clean rings: drop repeated points (incl. a closing point), check Manhattan
+  std::vector<std::vector<Pt>> P(polys_in.size());
+  for (size_t k = 0; k < polys_in.size(); ++k) {
+    auto& r = P[k];
+    for (auto& v : polys_in[k]) {
+      Pt q{v[0], v[1]};
+      if (r.empty() || !(r.back() == q)) r.push_back(q);
+    }
+    while (r.size() > 1 && r.front() == r.back()) r.pop_back();
+    for (size_t i = 0; i < r.size(); ++i) {
+      const Pt &a = r[i], &b = r[(i + 1) % r.size()];
+      if (a.x != b.x && a.y != b.y)
+        throw std::runtime_error("non-Manhattan polygon: this version merges Manhattan layouts only");
+    }
+  }
+  const auto& T = P[t];
+  if (T.size() < 3) throw std::runtime_error("degenerate target polygon");
+  i64 tx0 = T[0].x, ty0 = T[0].y, tx1 = tx0, ty1 = ty0;
+  for (auto& v : T) { tx0 = std::min(tx0, v.x); ty0 = std::min(ty0, v.y); tx1 = std::max(tx1, v.x); ty1 = std::max(ty1, v.y); }
+  const i64 R = p.halo;
+  const i64 W0 = tx0 - R, W1 = tx1 + R, H0 = ty0 - R, H1 = ty1 + R;
+
+  // compressed grid over the window
+  std::vector<i64> xs{W0, W1}, ys{H0, H1};
+  for (auto& r : P)
+    for (auto& v : r) {
+      if (v.x > W0 && v.x < W1) xs.push_back(v.x);
+      if (v.y > H0 && v.y < H1) ys.push_back(v.y);
+    }
+  std::sort(xs.begin(), xs.end()); xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+  std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+  const size_t nx = xs.size() - 1, ny = ys.size() - 1;
+  std::vector<uint8_t> fill(nx * ny, 0), tfill(nx * ny, 0);
+
+  auto raster = [&](const std::vector<Pt>& r, std::vector<uint8_t>& out) {
+    struct VE { i64 x, ylo, yhi; int s; };
+    std::vector<VE> ve;
+    i64 rylo = r[0].y, ryhi = r[0].y;
+    for (size_t i = 0; i < r.size(); ++i) {
+      const Pt &a = r[i], &b = r[(i + 1) % r.size()];
+      rylo = std::min(rylo, a.y); ryhi = std::max(ryhi, a.y);
+      if (a.x == b.x && a.y != b.y) ve.push_back({a.x, std::min(a.y, b.y), std::max(a.y, b.y), b.y > a.y ? 1 : -1});
+    }
+    std::vector<std::pair<i64, int>> cr;
+    for (size_t j = 0; j < ny; ++j) {
+      i64 yc2 = ys[j] + ys[j + 1];
+      if (yc2 <= 2 * rylo || yc2 >= 2 * ryhi) continue;
+      cr.clear();
+      for (auto& e : ve) if (2 * e.ylo < yc2 && yc2 < 2 * e.yhi) cr.push_back({e.x, e.s});
+      std::sort(cr.begin(), cr.end());
+      int w = 0;
+      for (size_t k = 0; k + 1 < cr.size(); ++k) {
+        w -= cr[k].second;
+        if (w == 0) continue;
+        i64 lo = std::max(cr[k].first, W0), hi = std::min(cr[k + 1].first, W1);
+        if (lo >= hi) continue;
+        size_t i0 = size_t(std::lower_bound(xs.begin(), xs.end(), lo) - xs.begin());
+        size_t i1 = size_t(std::lower_bound(xs.begin(), xs.end(), hi) - xs.begin());
+        for (size_t i = i0; i < i1; ++i) out[j * nx + i] = 1;
+      }
+    }
+  };
+  for (auto& r : P) if (r.size() >= 3) raster(r, fill);
+  raster(T, tfill);
+
+  // connected components (4-neighbour) of the merged material
+  std::vector<int> comp(nx * ny, -1);
+  std::vector<uint8_t> comp_target;
+  {
+    std::vector<size_t> st;
+    for (size_t c0 = 0; c0 < nx * ny; ++c0) {
+      if (!fill[c0] || comp[c0] >= 0) continue;
+      int id = int(comp_target.size()); comp_target.push_back(0);
+      st.push_back(c0); comp[c0] = id;
+      while (!st.empty()) {
+        size_t c = st.back(); st.pop_back();
+        if (tfill[c]) comp_target[id] = 1;
+        size_t i = c % nx, j = c / nx;
+        size_t nb[4]; int n = 0;
+        if (i > 0) nb[n++] = c - 1;
+        if (i + 1 < nx) nb[n++] = c + 1;
+        if (j > 0) nb[n++] = c - nx;
+        if (j + 1 < ny) nb[n++] = c + nx;
+        for (int k = 0; k < n; ++k) if (fill[nb[k]] && comp[nb[k]] < 0) { comp[nb[k]] = id; st.push_back(nb[k]); }
+      }
+    }
+  }
+
+  // boundary edges, material on the left
+  struct BE { Pt a, b; int comp; };
+  std::vector<BE> be;
+  auto filled = [&](i64 i, i64 j) { return i >= 0 && j >= 0 && i < i64(nx) && j < i64(ny) && fill[size_t(j) * nx + size_t(i)]; };
+  for (size_t j = 0; j < ny; ++j)
+    for (size_t i = 0; i < nx; ++i) {
+      if (!fill[j * nx + i]) continue;
+      int c = comp[j * nx + i];
+      i64 x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+      if (!filled(i64(i), i64(j) - 1)) be.push_back({{x0, y0}, {x1, y0}, c});
+      if (!filled(i64(i) + 1, i64(j))) be.push_back({{x1, y0}, {x1, y1}, c});
+      if (!filled(i64(i), i64(j) + 1)) be.push_back({{x1, y1}, {x0, y1}, c});
+      if (!filled(i64(i) - 1, i64(j))) be.push_back({{x0, y1}, {x0, y0}, c});
+    }
+  std::map<Pt, std::vector<int>> outgoing;
+  for (int e = 0; e < int(be.size()); ++e) outgoing[be[e].a].push_back(e);
+  std::vector<uint8_t> used(be.size(), 0);
+  std::vector<std::vector<Pt>> loops;
+  std::vector<uint8_t> ltarget;
+  for (int s = 0; s < int(be.size()); ++s) {
+    if (used[s]) continue;
+    std::vector<Pt> L;
+    int cur = s;
+    for (;;) {
+      used[cur] = 1; L.push_back(be[cur].a);
+      const Pt& v = be[cur].b;
+      i64 dx = be[cur].b.x - be[cur].a.x, dy = be[cur].b.y - be[cur].a.y;
+      int best = -1, bestc = -2;
+      for (int e : outgoing[v]) {
+        i64 ex = be[e].b.x - be[e].a.x, ey = be[e].b.y - be[e].a.y;
+        i128 cr = i128(dx) * ey - i128(dy) * ex;
+        int c = cr > 0 ? 1 : (cr == 0 ? 0 : -1);   // prefer left turn: keeps diagonal touches apart
+        if (c > bestc) { bestc = c; best = e; }
+      }
+      if (best < 0) throw std::runtime_error("open boundary while tracing");
+      if (best == s) break;
+      if (used[best]) throw std::runtime_error("boundary tracing revisited an edge");
+      cur = best;
+    }
+    canonical_loop(L);
+    loops.push_back(std::move(L));
+    ltarget.push_back(comp_target[be[s].comp]);
+  }
+
+  // anchor frame
+  for (auto& L : loops) for (auto& v : L) { v.x -= tx0; v.y -= ty0; }
+  const i64 w = tx1 - tx0, h = ty1 - ty0;
+
+  Context best;
+  bool have = false;
+  const int nk = p.fold_orient ? 8 : 1;
+  for (int k = 0; k < nk; ++k) {
+    i64 mx = INT64_MAX, my = INT64_MAX;
+    i64 cx[4] = {0, w, w, 0}, cy[4] = {0, 0, h, h};
+    for (int i = 0; i < 4; ++i) { apply_orient(k, cx[i], cy[i]); mx = std::min(mx, cx[i]); my = std::min(my, cy[i]); }
+    std::vector<std::pair<std::vector<Pt>, uint8_t>> TL;
+    for (size_t li = 0; li < loops.size(); ++li) {
+      std::vector<Pt> L = loops[li];
+      for (auto& v : L) { apply_orient(k, v.x, v.y); v.x -= mx; v.y -= my; }
+      if (k >= 4) std::reverse(L.begin(), L.end());   // a mirror flips orientation: keep material on the left
+      canonical_loop(L);
+      TL.push_back({std::move(L), ltarget[li]});
+    }
+    std::sort(TL.begin(), TL.end(), [](const auto& a, const auto& b) {
+      if (loop_less(a.first, b.first)) return true;
+      if (loop_less(b.first, a.first)) return false;
+      return a.second < b.second;
+    });
+    Context c;
+    c.R = R; c.w = (k & 1) ? h : w; c.h = (k & 1) ? w : h;
+    c.orient = k; c.ax = tx0; c.ay = ty0; c.sx = mx; c.sy = my;
+    c.words = {1, int32_t(R), int32_t(c.w), int32_t(c.h), int32_t(TL.size())};
+    for (auto& [L, tg] : TL) {
+      c.words.push_back(tg); c.words.push_back(int32_t(L.size()));
+      for (auto& v : L) { c.words.push_back(int32_t(v.x)); c.words.push_back(int32_t(v.y)); }
+      c.loops.push_back(L); c.loop_target.push_back(tg);
+    }
+    if (!have || c.words < best.words) { best = std::move(c); have = true; }
+  }
+  murmur3_128(best.words.data(), best.words.size() * 4, 0x0BB0, best.hash);
+  return best;
+}
+
+// ------------------------------------------------------------------ geometry helpers
+static inline i128 orient(const Pt& a, const Pt& b, const Pt& c) {
+  return i128(b.x - a.x) * (c.y - a.y) - i128(b.y - a.y) * (c.x - a.x);
+}
+static inline int sgn(i128 v) { return v > 0 ? 1 : (v < 0 ? -1 : 0); }
+static inline bool on_seg(const Pt& a, const Pt& b, const Pt& p) {   // p on closed segment ab (collinear assumed)
+  return std::min(a.x, b.x) <= p.x && p.x <= std::max(a.x, b.x) && std::min(a.y, b.y) <= p.y && p.y <= std::max(a.y, b.y);
+}
+static bool seg_touch(const Pt& a, const Pt& b, const Pt& c, const Pt& d) {   // closed segments meet
+  int o1 = sgn(orient(a, b, c)), o2 = sgn(orient(a, b, d)), o3 = sgn(orient(c, d, a)), o4 = sgn(orient(c, d, b));
+  if (o1 != o2 && o3 != o4) return true;
+  if (o1 == 0 && on_seg(a, b, c)) return true;
+  if (o2 == 0 && on_seg(a, b, d)) return true;
+  if (o3 == 0 && on_seg(c, d, a)) return true;
+  if (o4 == 0 && on_seg(c, d, b)) return true;
+  return false;
+}
+// exact comparison of CCW angles measured from u: is angle(u -> v) < angle(u -> w)? angles in [0, 2pi)
+struct AngKey { int half; i128 d, c; };
+static inline AngKey ang_key(i64 ux, i64 uy, i64 vx, i64 vy) {
+  i128 d = i128(ux) * vx + i128(uy) * vy, c = i128(ux) * vy - i128(uy) * vx;
+  return {(c < 0 || (c == 0 && d < 0)) ? 1 : 0, d, c};
+}
+static inline int ang_cmp(const AngKey& a, const AngKey& b) {   // -1, 0, 1
+  if (a.half != b.half) return a.half < b.half ? -1 : 1;
+  // same half-plane: compare by cross product of (d, c) vectors. Values reach ~1e16, product ~1e32: fits i128.
+  i128 cr = a.d * b.c - a.c * b.d;
+  if (cr > 0) return -1;
+  if (cr < 0) return 1;
+  return 0;
+}
+static inline bool ang_zero(const AngKey& a) { return a.half == 0 && a.c == 0; }
+
+static double seg_dist2(double px, double py, const Pt& a, const Pt& b) {
+  double ax = double(a.x), ay = double(a.y), bx = double(b.x), by = double(b.y);
+  double vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay;
+  double L2 = vx * vx + vy * vy, t = L2 > 0 ? (vx * wx + vy * wy) / L2 : 0.0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  double dx = wx - t * vx, dy = wy - t * vy;
+  return dx * dx + dy * dy;
+}
+// triangle shape quality 2A / (l1^2 + l2^2 + l3^2) kept as an exact fraction (1/(2 sqrt 3) for equilateral)
+struct Qual {
+  i128 num = 0, den = 1;
+  bool better(const Qual& o) const { return num * o.den > o.num * den; }
+  bool scaled_better(const Qual& o, int a, int b) const { return num * o.den * a > o.num * den * b; }
+};
+static Qual quality(const Pt& A, const Pt& B, const Pt& C) {
+  i128 a2 = i128(B.x - A.x) * (C.y - A.y) - i128(B.y - A.y) * (C.x - A.x);
+  auto l2 = [](const Pt& u, const Pt& v) { i128 dx = u.x - v.x, dy = u.y - v.y; return dx * dx + dy * dy; };
+  return {a2, l2(A, B) + l2(B, C) + l2(C, A)};
+}
+static double min_angle(const Pt& A, const Pt& B, const Pt& C) {   // degrees
+  const Pt* P[3] = {&A, &B, &C};
+  double m = 180;
+  for (int k = 0; k < 3; ++k) {
+    const Pt &p = *P[k], &q = *P[(k + 1) % 3], &r = *P[(k + 2) % 3];
+    double ux = double(q.x - p.x), uy = double(q.y - p.y), vx = double(r.x - p.x), vy = double(r.y - p.y);
+    m = std::min(m, std::atan2(std::fabs(ux * vy - uy * vx), ux * vx + uy * vy) * (180.0 / M_PI));
+  }
+  return m;
+}
+static int winding(const std::vector<std::vector<Pt>>& loops, const std::vector<uint8_t>* sel, i64 px, i64 py, i64 scale_num) {
+  // winding number of point (px, py) (in units 1/scale_num of loop units) w.r.t. loops; point not on edges
+  int w = 0;
+  for (size_t li = 0; li < loops.size(); ++li) {
+    if (sel && !(*sel)[li]) continue;
+    const auto& L = loops[li];
+    for (size_t i = 0; i < L.size(); ++i) {
+      Pt a{L[i].x * scale_num, L[i].y * scale_num}, b{L[(i + 1) % L.size()].x * scale_num, L[(i + 1) % L.size()].y * scale_num};
+      Pt p{px, py};
+      if (a.y <= py) { if (b.y > py && orient(a, b, p) > 0) ++w; }
+      else { if (b.y <= py && orient(a, b, p) < 0) --w; }
+    }
+  }
+  return w;
+}
+
+// ------------------------------------------------------------------ mesher
+namespace {
+struct FKey {
+  i64 len2; int a, b;
+  bool operator<(const FKey& o) const {
+    if (len2 != o.len2) return len2 < o.len2;
+    if (a != o.a) return a < o.a;
+    return b < o.b;
+  }
+};
+struct Mesher {
+  const Params& p;
+  int q;
+  i64 X0, X1, Y0, Y1;                       // window, mesh units
+  std::vector<std::pair<Pt, Pt>> size_edges; // polygon edges (not window cuts), mesh units
+  std::vector<Pt> nodes;
+  std::vector<uint8_t> kind;
+  std::vector<std::array<int, 3>> tris;
+  std::vector<uint8_t> tmat;
+  std::set<FKey> pq;
+  std::map<std::pair<int, int>, uint8_t> front;   // directed edge -> label (1 material)
+  std::vector<std::vector<int>> fout, fin;       // front adjacency
+  std::vector<int> fnodes_count;
+  int steps = 0;
+  // uniform bucket grid over the window for front edges and front nodes (speed only: every query
+  // result is either a yes/no answer or sorted before use, so the grid never changes the mesh)
+  i64 G = 1; i64 gnx = 1, gny = 1;
+  std::vector<std::vector<std::pair<int, int>>> gedge;
+  std::vector<std::vector<int>> gnode;
+
+  explicit Mesher(const Params& pp) : p(pp), q(pp.q) {}
+
+  void init_grid() {
+    G = std::max<i64>(1, i64(p.hmax * q));
+    gnx = (X1 - X0) / G + 1; gny = (Y1 - Y0) / G + 1;
+    gedge.assign(size_t(gnx * gny), {}); gnode.assign(size_t(gnx * gny), {});
+  }
+  i64 gcx(i64 x) const { return std::min(std::max<i64>((x - X0) / G, 0), gnx - 1); }
+  i64 gcy(i64 y) const { return std::min(std::max<i64>((y - Y0) / G, 0), gny - 1); }
+  template <class F> void each_cell(i64 x0, i64 y0, i64 x1, i64 y1, F&& f) const {
+    for (i64 j = gcy(y0); j <= gcy(y1); ++j)
+      for (i64 i = gcx(x0); i <= gcx(x1); ++i) f(size_t(j * gnx + i));
+  }
+  void grid_edge(int a, int b, bool add) {
+    const Pt &A = nodes[a], &B = nodes[b];
+    each_cell(std::min(A.x, B.x), std::min(A.y, B.y), std::max(A.x, B.x), std::max(A.y, B.y), [&](size_t c) {
+      auto& v = gedge[c];
+      if (add) v.push_back({a, b});
+      else v.erase(std::find(v.begin(), v.end(), std::make_pair(a, b)));
+    });
+  }
+  void grid_node(int n, bool add) {
+    auto& v = gnode[size_t(gcy(nodes[n].y) * gnx + gcx(nodes[n].x))];
+    if (add) v.push_back(n); else v.erase(std::find(v.begin(), v.end(), n));
+  }
+  // front nodes whose position lies in the box (unordered)
+  template <class F> void nodes_in_box(i64 x0, i64 y0, i64 x1, i64 y1, F&& f) const {
+    each_cell(x0, y0, x1, y1, [&](size_t c) { for (int n : gnode[c]) f(n); });
+  }
+
+  double hsize(double x, double y) const {   // size field, mesh units
+    double d2 = 1e300;
+    for (auto& e : size_edges) d2 = std::min(d2, seg_dist2(x, y, e.first, e.second));
+    double d = size_edges.empty() ? 1e300 : std::sqrt(d2);
+    return std::min(p.hmax * q, p.hmin * q + p.grade * d);
+  }
+  int add_node(const Pt& v, uint8_t k) {
+    nodes.push_back(v); kind.push_back(k); fout.emplace_back(); fin.emplace_back(); fnodes_count.push_back(0);
+    return int(nodes.size()) - 1;
+  }
+  static i64 len2(const Pt& a, const Pt& b) { i64 dx = a.x - b.x, dy = a.y - b.y; return dx * dx + dy * dy; }
+  void front_add(int a, int b, uint8_t lab) {
+    if (front.count({a, b})) throw std::runtime_error("front edge added twice");
+    front[{a, b}] = lab;
+    pq.insert({len2(nodes[a], nodes[b]), a, b});
+    fout[a].push_back(b); fin[b].push_back(a);
+    if (fnodes_count[a]++ == 0) grid_node(a, true);
+    if (fnodes_count[b]++ == 0) grid_node(b, true);
+    grid_edge(a, b, true);
+  }
+  void front_remove(int a, int b) {
+    front.erase({a, b});
+    pq.erase({len2(nodes[a], nodes[b]), a, b});
+    fout[a].erase(std::find(fout[a].begin(), fout[a].end(), b));
+    fin[b].erase(std::find(fin[b].begin(), fin[b].end(), a));
+    if (--fnodes_count[a] == 0) grid_node(a, false);
+    if (--fnodes_count[b] == 0) grid_node(b, false);
+    grid_edge(a, b, false);
+  }
+
+  // free sector checks -----------------------------------------------------------
+  // at node n, is direction t strictly inside the free sector that starts at front edge n->r (CCW)?
+  bool in_sector_ccw(int n, int r, const Pt& t, int tc) const {
+    const Pt& N = nodes[n];
+    i64 ux = nodes[r].x - N.x, uy = nodes[r].y - N.y;
+    AngKey at = ang_key(ux, uy, t.x - N.x, t.y - N.y);
+    if (ang_zero(at)) return false;
+    auto chk = [&](int o) {
+      AngKey ao = ang_key(ux, uy, nodes[o].x - N.x, nodes[o].y - N.y);
+      if (ang_zero(ao)) return true;     // same direction as the base edge (its other-side copy): no limit
+      int cmp = ang_cmp(at, ao);
+      return cmp < 0 || (cmp == 0 && o == tc);   // the edge to the apex itself bounds the sector
+    };
+    for (int o : fout[n]) if (o != r && !chk(o)) return false;
+    for (int o : fin[n]) if (o != r && !chk(o)) return false;
+    return true;
+  }
+  // at node n, is direction t strictly inside the free sector that ends at front edge r->n (CW from n->r)?
+  bool in_sector_cw(int n, int r, const Pt& t, int tc) const {
+    const Pt& N = nodes[n];
+    // CW angle from u to v = CCW angle from v to u; mirror y to reuse the CCW machinery
+    i64 ux = nodes[r].x - N.x, uy = -(nodes[r].y - N.y);
+    AngKey at = ang_key(ux, uy, t.x - N.x, -(t.y - N.y));
+    if (ang_zero(at)) return false;
+    auto chk = [&](int o) {
+      AngKey ao = ang_key(ux, uy, nodes[o].x - N.x, -(nodes[o].y - N.y));
+      if (ang_zero(ao)) return true;
+      int cmp = ang_cmp(at, ao);
+      return cmp < 0 || (cmp == 0 && o == tc);   // the edge to the apex itself bounds the sector
+    };
+    for (int o : fout[n]) if (o != r && !chk(o)) return false;
+    for (int o : fin[n]) if (o != r && !chk(o)) return false;
+    return true;
+  }
+  // existing front node c used as apex of CCW triangle (a, b, c): sector at c from c->a CCW to c->b must be free
+  bool apex_sector_ok(int a, int b, int c) const {
+    const Pt& C = nodes[c];
+    i64 ux = nodes[a].x - C.x, uy = nodes[a].y - C.y;
+    AngKey aB = ang_key(ux, uy, nodes[b].x - C.x, nodes[b].y - C.y);
+    std::vector<std::pair<AngKey, bool>> E;   // (angle from c->a, outgoing)
+    for (int o : fout[c]) E.push_back({ang_key(ux, uy, nodes[o].x - C.x, nodes[o].y - C.y), true});
+    for (int o : fin[c]) E.push_back({ang_key(ux, uy, nodes[o].x - C.x, nodes[o].y - C.y), false});
+    if (E.empty()) return false;
+    // (1) no front edge strictly inside the triangle's corner
+    for (auto& e : E) if (!ang_zero(e.first) && ang_cmp(e.first, aB) < 0) return false;
+    // (2) the edge at or just before c->a (going CCW) must be outgoing: its free side is CCW of it
+    bool any0 = false;
+    for (auto& e : E) if (ang_zero(e.first)) any0 = true;
+    const AngKey* pv = nullptr;
+    if (!any0) for (auto& e : E) if (!pv || ang_cmp(*pv, e.first) < 0) pv = &e.first;
+    bool prev_out = false;
+    for (auto& e : E) if ((any0 ? ang_zero(e.first) : ang_cmp(e.first, *pv) == 0) && e.second) prev_out = true;
+    // (3) the first edge at or after c->b must be incoming: its free side is CW of it
+    const AngKey* nx = nullptr;
+    for (auto& e : E) if (!ang_zero(e.first) && ang_cmp(e.first, aB) >= 0 && (!nx || ang_cmp(e.first, *nx) < 0)) nx = &e.first;
+    if (!nx) for (auto& e : E) if (ang_zero(e.first)) nx = &e.first;   // only edges along c->a: wraps round
+    bool next_in = false;
+    if (nx) for (auto& e : E) if (ang_cmp(e.first, *nx) == 0 && !e.second) next_in = true;
+    return prev_out && next_in;
+  }
+
+  bool valid(int a, int b, int c, const Pt& C) const {
+    const Pt &A = nodes[a], &B = nodes[b];
+    if (orient(A, B, C) <= 0) return false;
+    if (!in_sector_ccw(a, b, C, c)) return false;
+    if (!in_sector_cw(b, a, C, c)) return false;
+    if (c >= 0 && !apex_sector_ok(a, b, c)) return false;
+    if (c < 0 && !(C.x > X0 && C.x < X1 && C.y > Y0 && C.y < Y1)) return false;
+    // new edges against the front edges near the triangle
+    const i64 bx0 = std::min({A.x, B.x, C.x}), by0 = std::min({A.y, B.y, C.y});
+    const i64 bx1 = std::max({A.x, B.x, C.x}), by1 = std::max({A.y, B.y, C.y});
+    bool bad = false;
+    each_cell(bx0, by0, bx1, by1, [&](size_t cell) {
+     if (bad) return;
+     for (auto& e : gedge[cell]) {
+      int u = e.first, v = e.second;
+      const Pt &U = nodes[u], &V = nodes[v];
+      for (int s = 0; s < 2; ++s) {
+        int s0 = s == 0 ? a : b;
+        const Pt& S0 = nodes[s0];
+        bool share0 = (u == s0 || v == s0), sharec = (c >= 0 && (u == c || v == c));
+        if (share0 && sharec) continue;   // the front edge is this very segment
+        if (share0 || sharec) {
+          // shared endpoint: only a collinear overlap is a conflict
+          int sh = share0 ? s0 : c;
+          int oth_f = (u == sh) ? v : u;
+          const Pt& O = nodes[oth_f];
+          const Pt& Q = share0 ? C : S0;   // other end of the new segment
+          if (orient(S0, C, O) == 0 && on_seg(S0, C, O)) { bad = true; return; }
+          if (orient(U, V, Q) == 0 && on_seg(U, V, Q)) { bad = true; return; }
+          continue;
+        }
+        if (seg_touch(S0, C, U, V)) { bad = true; return; }
+      }
+     }
+    });
+    if (bad) return false;
+    // no front node inside or on the triangle
+    nodes_in_box(bx0, by0, bx1, by1, [&](int n) {
+      if (bad || n == a || n == b || n == c) return;
+      const Pt& N = nodes[n];
+      if (orient(A, B, N) >= 0 && orient(B, C, N) >= 0 && orient(C, A, N) >= 0) bad = true;
+    });
+    return !bad;
+  }
+
+  void run() {
+    while (!pq.empty()) {
+      FKey k = *pq.begin();
+      int a = k.a, b = k.b;
+      uint8_t lab = front.at({a, b});
+      front_remove(a, b);
+      ++steps;
+      const Pt &A = nodes[a], &B = nodes[b];
+      double L = std::sqrt(double(k.len2));
+      double mx = 0.5 * (double(A.x) + double(B.x)), my = 0.5 * (double(A.y) + double(B.y));
+      double s = hsize(mx, my);
+      s = std::min(std::max(s, 0.55 * L), 2.0 * L);
+      double ht = std::sqrt(s * s - 0.25 * L * L);
+      double nx = -(double(B.y) - double(A.y)) / L, ny = (double(B.x) - double(A.x)) / L;
+      auto ideal = [&](double f) { return Pt{std::llround(mx + nx * ht * f), std::llround(my + ny * ht * f)}; };
+      Pt P = ideal(1.0);
+
+      int c = -1; Pt C{};
+      // 1. candidates: front nodes within 0.9 s of the ideal point, and the ideal point itself.
+      //    Pick the best shape (exact integer quality, so no libm rounding can change the choice);
+      //    an existing node wins unless the new point is clearly better (closes fronts early).
+      {
+        std::vector<std::pair<i64, int>> cand;
+        const double r = 0.9 * s;
+        const i64 r2 = i64(r * r);
+        const i64 ri = i64(r) + 1;
+        nodes_in_box(P.x - ri, P.y - ri, P.x + ri, P.y + ri, [&](int n) {
+          if (n == a || n == b) return;
+          i64 d2 = len2(nodes[n], P);
+          if (d2 <= r2) cand.push_back({d2, n});
+        });
+        std::sort(cand.begin(), cand.end());
+        Qual best{}; bool have = false;
+        for (auto& [d2, n] : cand) {
+          if (orient(A, B, nodes[n]) <= 0) continue;
+          Qual qn = quality(A, B, nodes[n]);
+          if (have && !qn.better(best)) continue;
+          if (valid(a, b, n, nodes[n])) { best = qn; have = true; c = n; C = nodes[n]; }
+        }
+        double dmin = 0.5 * s;
+        i64 dmin2 = i64(dmin * dmin);
+        bool far = true;
+        { const i64 di = i64(dmin) + 1;
+          nodes_in_box(P.x - di, P.y - di, P.x + di, P.y + di, [&](int n) { if (len2(nodes[n], P) < dmin2) far = false; }); }
+        if (far && orient(A, B, P) > 0) {
+          Qual qp = quality(A, B, P);
+          // new point only if quality(new) * 4 > quality(existing) * 5
+          if ((!have || qp.scaled_better(best, 4, 5)) && valid(a, b, -1, P)) { c = -2; C = P; }
+        }
+      }
+      // 2. lower new points
+      if (c == -1)
+        for (double f : {0.75, 0.5, 0.3}) {
+          Pt Q = ideal(f);
+          double dmin = 0.5 * s * f;
+          i64 dmin2 = i64(dmin * dmin);
+          bool far = true;
+          { const i64 di = i64(dmin) + 1;
+            nodes_in_box(Q.x - di, Q.y - di, Q.x + di, Q.y + di, [&](int n) { if (len2(nodes[n], Q) < dmin2) far = false; }); }
+          if (far && valid(a, b, -1, Q)) { c = -2; C = Q; break; }
+        }
+      // 3. any front node to the left, nearest to the edge midpoint first
+      if (c == -1) {
+        std::vector<std::pair<i64, int>> all;
+        Pt M2{A.x + B.x, A.y + B.y};
+        for (size_t n = 0; n < nodes.size(); ++n) {
+          if (!fnodes_count[n] || int(n) == a || int(n) == b) continue;
+          if (orient(A, B, nodes[n]) <= 0) continue;
+          i64 dx = 2 * nodes[n].x - M2.x, dy = 2 * nodes[n].y - M2.y;
+          all.push_back({dx * dx + dy * dy, int(n)});
+        }
+        std::sort(all.begin(), all.end());
+        for (auto& [d2, n] : all) if (valid(a, b, n, nodes[n])) { c = n; C = nodes[n]; break; }
+      }
+      if (c == -1)
+        throw std::runtime_error("advancing front stuck at edge (" + std::to_string(A.x) + "," + std::to_string(A.y) + ")-(" +
+                                 std::to_string(B.x) + "," + std::to_string(B.y) + ")");
+      if (c == -2) c = add_node(C, 0);
+      tris.push_back({a, b, c}); tmat.push_back(lab);
+      if (front.count({b, c})) front_remove(b, c); else front_add(c, b, lab);
+      if (front.count({c, a})) front_remove(c, a); else front_add(a, c, lab);
+    }
+  }
+
+  void smooth() {
+    const size_t N = nodes.size();
+    std::vector<std::vector<int>> nb(N), nt(N);
+    for (size_t t = 0; t < tris.size(); ++t)
+      for (int k = 0; k < 3; ++k) {
+        int u = tris[t][k], v = tris[t][(k + 1) % 3];
+        nb[u].push_back(v); nb[v].push_back(u); nt[u].push_back(int(t));
+      }
+    for (auto& v : nb) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); }
+    for (int it = 0; it < p.smooth_iters; ++it) {
+      for (size_t n = 0; n < N; ++n) {
+        if (kind[n] || nb[n].empty()) continue;
+        i64 sx = 0, sy = 0;
+        for (int m : nb[n]) { sx += nodes[m].x; sy += nodes[m].y; }
+        i64 k = i64(nb[n].size());
+        // exact rounding of the average (half away from zero), integer only
+        auto rdiv = [](i64 s, i64 d) { return s >= 0 ? (2 * s + d) / (2 * d) : -((-2 * s + d) / (2 * d)); };
+        Pt np{rdiv(sx, k), rdiv(sy, k)};
+        if (np == nodes[n]) continue;
+        Pt old = nodes[n]; nodes[n] = np;
+        bool ok = true;
+        for (int t : nt[n]) if (orient(nodes[tris[t][0]], nodes[tris[t][1]], nodes[tris[t][2]]) <= 0) { ok = false; break; }
+        if (!ok) nodes[n] = old;
+      }
+    }
+  }
+};
+
+// discretise segment a->b into points (endpoints excluded), graded by the size field
+std::vector<Pt> split_segment(const Mesher& M, const Pt& a, const Pt& b) {
+  double L = std::sqrt(double(Mesher::len2(a, b)));
+  const int NS = 64;
+  std::vector<double> cum(NS + 1, 0.0);
+  double prev = 1.0 / M.hsize(double(a.x), double(a.y));
+  for (int i = 1; i <= NS; ++i) {
+    double t = double(i) / NS;
+    double cur = 1.0 / M.hsize(double(a.x) + t * double(b.x - a.x), double(a.y) + t * double(b.y - a.y));
+    cum[i] = cum[i - 1] + 0.5 * (prev + cur) * L / NS;
+    prev = cur;
+  }
+  long n = std::max(1L, std::lround(cum[NS]));
+  std::vector<Pt> out;
+  for (long k = 1; k < n; ++k) {
+    double target = cum[NS] * double(k) / double(n);
+    int i = int(std::upper_bound(cum.begin(), cum.end(), target) - cum.begin());
+    i = std::min(std::max(i, 1), NS);
+    double f = (target - cum[i - 1]) / (cum[i] - cum[i - 1]);
+    double t = (double(i - 1) + f) / NS;
+    Pt v{std::llround(double(a.x) + t * double(b.x - a.x)), std::llround(double(a.y) + t * double(b.y - a.y))};
+    if (v == a || v == b || (!out.empty() && v == out.back())) continue;
+    out.push_back(v);
+  }
+  return out;
+}
+}  // namespace
+
+Mesh make_mesh(const Context& c, const Params& p) {
+  Mesher M(p);
+  const i64 q = p.q;
+  M.X0 = -c.R * q; M.X1 = (c.w + c.R) * q; M.Y0 = -c.R * q; M.Y1 = (c.h + c.R) * q;
+  M.init_grid();
+  auto onW = [&](const Pt& a, const Pt& b) {
+    return (a.x == b.x && (a.x == M.X0 || a.x == M.X1)) || (a.y == b.y && (a.y == M.Y0 || a.y == M.Y1));
+  };
+  // segments
+  struct Seg { Pt a, b; int left, right; uint8_t kind; };   // label: 1 material, 0 open, -1 none
+  std::vector<Seg> segs;
+  std::set<std::pair<Pt, Pt>> loop_edges;
+  std::vector<Pt> on_boundary;
+  for (auto& L : c.loops)
+    for (size_t i = 0; i < L.size(); ++i) {
+      Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
+      bool w = onW(a, b);
+      segs.push_back({a, b, 1, w ? -1 : 0, uint8_t(w ? 3 : 1)});
+      if (!w) M.size_edges.push_back({a, b});
+      loop_edges.insert({std::min(a, b), std::max(a, b)});
+      if (a.x == M.X0 || a.x == M.X1 || a.y == M.Y0 || a.y == M.Y1) on_boundary.push_back(a);
+    }
+  Pt WC[4] = {{M.X0, M.Y0}, {M.X1, M.Y0}, {M.X1, M.Y1}, {M.X0, M.Y1}};
+  for (int s = 0; s < 4; ++s) {
+    Pt a = WC[s], b = WC[(s + 1) % 4];
+    std::vector<Pt> pts{a, b};
+    for (auto& v : on_boundary) if (orient(a, b, v) == 0 && on_seg(a, b, v) && !(v == a) && !(v == b)) pts.push_back(v);
+    std::sort(pts.begin(), pts.end(), [&](const Pt& u, const Pt& v) {
+      return Mesher::len2(a, u) < Mesher::len2(a, v);
+    });
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+      Pt u = pts[i], v = pts[i + 1];
+      if (loop_edges.count({std::min(u, v), std::max(u, v)})) continue;
+      segs.push_back({u, v, 0, -1, 2});
+    }
+  }
+  // nodes and initial front
+  std::map<Pt, int> vid;
+  auto vnode = [&](const Pt& v, uint8_t k) {
+    auto it = vid.find(v);
+    if (it != vid.end()) { M.kind[it->second] |= k; return it->second; }
+    int id = M.add_node(v, k); vid[v] = id; return id;
+  };
+  for (auto& s : segs) {
+    std::vector<int> ids{vnode(s.a, s.kind)};
+    for (auto& v : split_segment(M, s.a, s.b)) ids.push_back(M.add_node(v, s.kind));
+    ids.push_back(vnode(s.b, s.kind));
+    for (size_t i = 0; i + 1 < ids.size(); ++i) {
+      if (s.left >= 0) M.front_add(ids[i], ids[i + 1], uint8_t(s.left));
+      if (s.right >= 0) M.front_add(ids[i + 1], ids[i], uint8_t(s.right));
+    }
+  }
+  M.run();
+  M.smooth();
+
+  // canonical numbering
+  const size_t N = M.nodes.size();
+  std::vector<int> order(N);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int u, int v) { return M.nodes[u] < M.nodes[v]; });
+  std::vector<int> inv(N);
+  for (size_t i = 0; i < N; ++i) inv[order[i]] = int(i);
+  Mesh out;
+  out.q = p.q;
+  out.n_front_steps = M.steps;
+  out.nodes.resize(N); out.node_kind.resize(N);
+  for (size_t i = 0; i < N; ++i) { out.nodes[i] = M.nodes[order[i]]; out.node_kind[i] = M.kind[order[i]]; }
+  std::vector<std::pair<std::array<int32_t, 3>, uint8_t>> T;
+  for (size_t t = 0; t < M.tris.size(); ++t) {
+    std::array<int32_t, 3> v{inv[M.tris[t][0]], inv[M.tris[t][1]], inv[M.tris[t][2]]};
+    int m = int(std::min_element(v.begin(), v.end()) - v.begin());
+    std::rotate(v.begin(), v.begin() + m, v.end());
+    T.push_back({v, M.tmat[t]});
+  }
+  std::sort(T.begin(), T.end());
+  for (auto& [v, l] : T) { out.tris.push_back(v); out.tri_material.push_back(l); }
+
+  // ownership: within own_dist of the target and not closer to another shape
+  out.owned.assign(N, 0);
+  {
+    std::vector<std::pair<Pt, Pt>> te, oe;
+    for (size_t li = 0; li < c.loops.size(); ++li) {
+      const auto& L = c.loops[li];
+      for (size_t i = 0; i < L.size(); ++i) {
+        Pt a{L[i].x * q, L[i].y * q}, b{L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q};
+        (c.loop_target[li] ? te : oe).push_back({a, b});
+      }
+    }
+    std::vector<uint8_t> notsel(c.loop_target.size());
+    for (size_t i = 0; i < notsel.size(); ++i) notsel[i] = !c.loop_target[i];
+    const double od2 = (p.own_dist * q) * (p.own_dist * q);
+    for (size_t i = 0; i < N; ++i) {
+      double x = double(out.nodes[i].x), y = double(out.nodes[i].y);
+      double dt = 1e300, dn = 1e300;
+      for (auto& e : te) dt = std::min(dt, seg_dist2(x, y, e.first, e.second));
+      for (auto& e : oe) dn = std::min(dn, seg_dist2(x, y, e.first, e.second));
+      // inside a shape counts as distance 0 (2x scale keeps the test point off the edges' grid)
+      if (dt > 0 && winding(c.loops, &c.loop_target, 2 * out.nodes[i].x + 1, 2 * out.nodes[i].y + 1, 2 * q) != 0 &&
+          winding(c.loops, &c.loop_target, 2 * out.nodes[i].x - 1, 2 * out.nodes[i].y - 1, 2 * q) != 0) dt = 0;
+      if (dn > 0 && winding(c.loops, &notsel, 2 * out.nodes[i].x + 1, 2 * out.nodes[i].y + 1, 2 * q) != 0 &&
+          winding(c.loops, &notsel, 2 * out.nodes[i].x - 1, 2 * out.nodes[i].y - 1, 2 * q) != 0) dn = 0;
+      out.owned[i] = (dt <= od2 && dt <= dn) ? 1 : 0;
+    }
+  }
+
+  // quality
+  double amin = 180;
+  for (auto& t : out.tris)
+    for (int k = 0; k < 3; ++k) {
+      const Pt &A = out.nodes[t[k]], &B = out.nodes[t[(k + 1) % 3]], &C = out.nodes[t[(k + 2) % 3]];
+      double ux = double(B.x - A.x), uy = double(B.y - A.y), vx = double(C.x - A.x), vy = double(C.y - A.y);
+      double ang = std::atan2(std::fabs(ux * vy - uy * vx), ux * vx + uy * vy) * 180.0 / M_PI;
+      amin = std::min(amin, ang);
+    }
+  out.min_angle_deg = amin;
+
+  // fingerprint
+  std::vector<int64_t> buf{int64_t(out.q), int64_t(N), int64_t(out.tris.size())};
+  for (size_t i = 0; i < N; ++i) { buf.push_back(out.nodes[i].x); buf.push_back(out.nodes[i].y); buf.push_back(out.node_kind[i] | (out.owned[i] << 4)); }
+  for (size_t t = 0; t < out.tris.size(); ++t) { for (int k = 0; k < 3; ++k) buf.push_back(out.tris[t][k]); buf.push_back(out.tri_material[t]); }
+  murmur3_128(buf.data(), buf.size() * 8, 0x3E54, out.fingerprint);
+  return out;
+}
+
+std::vector<std::array<double, 2>> nodes_to_chip(const Context& c, const Mesh& m) {
+  const int inv = inverse_orient(c.orient);
+  std::vector<std::array<double, 2>> r(m.nodes.size());
+  for (size_t i = 0; i < m.nodes.size(); ++i) {
+    i64 x = m.nodes[i].x + c.sx * m.q, y = m.nodes[i].y + c.sy * m.q;
+    apply_orient(inv, x, y);
+    r[i] = {double(c.ax) + double(x) / m.q, double(c.ay) + double(y) / m.q};
+  }
+  return r;
+}
+
+std::string check_mesh(const Context& c, const Mesh& m) {
+  const i64 q = m.q;
+  const i64 X0 = -c.R * q, X1 = (c.w + c.R) * q, Y0 = -c.R * q, Y1 = (c.h + c.R) * q;
+  i128 a_all = 0, a_mat = 0;
+  std::map<std::pair<int, int>, int> dir;
+  for (size_t t = 0; t < m.tris.size(); ++t) {
+    const auto& T = m.tris[t];
+    i128 a2 = orient(m.nodes[T[0]], m.nodes[T[1]], m.nodes[T[2]]);
+    if (a2 <= 0) return "triangle " + std::to_string(t) + " not positive";
+    a_all += a2;
+    if (m.tri_material[t]) a_mat += a2;
+    for (int k = 0; k < 3; ++k) {
+      auto e = std::make_pair(T[k], T[(k + 1) % 3]);
+      if (dir.count(e)) return "directed edge used twice";
+      dir[e] = 1;
+    }
+    // label check: centroid (scaled by 3) inside material?
+    i64 cx = m.nodes[T[0]].x + m.nodes[T[1]].x + m.nodes[T[2]].x, cy = m.nodes[T[0]].y + m.nodes[T[1]].y + m.nodes[T[2]].y;
+    int w = winding(c.loops, nullptr, cx, cy, 3 * q);
+    if ((w != 0) != (m.tri_material[t] != 0)) return "triangle " + std::to_string(t) + " material label wrong";
+  }
+  for (auto& [e, v] : dir) {
+    if (dir.count({e.second, e.first})) continue;
+    const Pt &A = m.nodes[e.first], &B = m.nodes[e.second];
+    bool onb = (A.x == B.x && (A.x == X0 || A.x == X1)) || (A.y == B.y && (A.y == Y0 || A.y == Y1));
+    if (!onb) return "unmatched interior edge (hole or overlap)";
+  }
+  i128 win2 = i128(X1 - X0) * (Y1 - Y0) * 2;
+  if (a_all != win2) return "triangle areas do not sum to the window area";
+  i128 mat2 = 0;
+  for (auto& L : c.loops)
+    for (size_t i = 0; i < L.size(); ++i) {
+      const Pt &a = L[i], &b = L[(i + 1) % L.size()];
+      mat2 += i128(a.x * q) * (b.y * q) - i128(b.x * q) * (a.y * q);
+    }
+  if (a_mat != mat2) return "material triangle area differs from polygon area";
+  return "";
+}
+
+// ------------------------------------------------------------------ layout driver
+std::vector<Ring> window_polys(const Database& db, uint64_t target, const Params& p, size_t* target_pos) {
+  const int32_t* tb = db.bbox(target);
+  std::vector<uint8_t> on(db.header().n_layers, 0);
+  on[db.layer(target)] = 1;
+  std::vector<uint64_t> ids = db.query(tb[0] - p.halo, tb[1] - p.halo, tb[2] + p.halo, tb[3] + p.halo, on);
+  std::sort(ids.begin(), ids.end());
+  std::vector<Ring> out;
+  for (uint64_t i : ids) {
+    if (i == target && target_pos) *target_pos = out.size();
+    Ring r;
+    for (uint64_t k = db.voff(i); k < db.voff(i + 1); ++k) r.push_back({db.vtx()[2 * k], db.vtx()[2 * k + 1]});
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+LayoutResult mesh_layout(const Database& db, int layer, const Params& p, int threads, bool reuse,
+                         uint64_t order_seed, int64_t max_targets) {
+  LayoutResult R;
+  for (uint64_t i = 0; i < db.n_poly(); ++i)
+    if (db.layer(i) == layer) {
+      R.target.push_back(i);
+      if (max_targets >= 0 && int64_t(R.target.size()) >= max_targets) break;
+    }
+  const size_t n = R.target.size();
+  R.h0.assign(n, 0); R.h1.assign(n, 0); R.cls.assign(n, -1); R.rep.assign(n, 0); R.orient.assign(n, 0);
+  R.ax.assign(n, 0); R.ay.assign(n, 0); R.sx.assign(n, 0); R.sy.assign(n, 0);
+  R.f0.assign(n, 0); R.f1.assign(n, 0); R.n_nodes.assign(n, 0); R.n_tris.assign(n, 0); R.meshed.assign(n, 0);
+  threads = std::max(1, threads);
+  std::mutex emu;
+  auto note_err = [&](const std::string& s) { std::lock_guard<std::mutex> g(emu); if (R.first_error.empty()) R.first_error = s; };
+
+  // work order (optionally shuffled with a fixed-seed xorshift)
+  auto make_order = [&](size_t m) {
+    std::vector<size_t> o(m);
+    std::iota(o.begin(), o.end(), 0);
+    if (order_seed) {
+      uint64_t s = order_seed;
+      for (size_t i = m; i > 1; --i) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        std::swap(o[i - 1], o[s % i]);
+      }
+    }
+    return o;
+  };
+  auto par = [&](size_t m, const std::vector<size_t>& order, auto&& fn) {
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> th;
+    for (int k = 0; k < threads; ++k)
+      th.emplace_back([&] { for (size_t j; (j = next.fetch_add(1)) < m;) fn(order[j]); });
+    for (auto& t : th) t.join();
+  };
+
+  // phase 1: context hash of every target (parallel)
+  auto t0 = std::chrono::steady_clock::now();
+  par(n, make_order(n), [&](size_t k) {
+    try {
+      size_t tp = 0;
+      auto polys = window_polys(db, R.target[k], p, &tp);
+      Context c = make_context(polys, tp, p);
+      R.h0[k] = c.hash[0]; R.h1[k] = c.hash[1]; R.orient[k] = c.orient;
+      R.ax[k] = c.ax; R.ay[k] = c.ay; R.sx[k] = c.sx; R.sy[k] = c.sy;
+    } catch (const std::exception& e) { note_err("target " + std::to_string(R.target[k]) + ": " + e.what()); }
+  });
+  auto t1 = std::chrono::steady_clock::now();
+  R.t_context = std::chrono::duration<double>(t1 - t0).count();
+
+  // classes: sort by (hash, polygon index); representative = smallest index (= smallest quadkey)
+  std::vector<size_t> byh(n);
+  std::iota(byh.begin(), byh.end(), 0);
+  std::sort(byh.begin(), byh.end(), [&](size_t a, size_t b) {
+    if (R.h0[a] != R.h0[b]) return R.h0[a] < R.h0[b];
+    if (R.h1[a] != R.h1[b]) return R.h1[a] < R.h1[b];
+    return a < b;
+  });
+  std::vector<size_t> rep_of(n);
+  for (size_t i = 0; i < n;) {
+    size_t j = i;
+    while (j < n && R.h0[byh[j]] == R.h0[byh[i]] && R.h1[byh[j]] == R.h1[byh[i]]) ++j;
+    for (size_t k = i; k < j; ++k) rep_of[byh[k]] = byh[i];
+    i = j;
+  }
+  // class ids numbered by first appearance in polygon order
+  std::vector<int64_t> cid_of_rep(n, -1);
+  for (size_t k = 0; k < n; ++k) {
+    size_t r = rep_of[k];
+    if (cid_of_rep[r] < 0) cid_of_rep[r] = R.n_classes++;
+    R.cls[k] = cid_of_rep[r];
+    R.rep[k] = R.target[r];
+  }
+
+  // phase 2: mesh (all targets, or one per class)
+  std::vector<size_t> work;
+  for (size_t k = 0; k < n; ++k) if (!reuse || rep_of[k] == k) work.push_back(k);
+  auto ord = make_order(work.size());
+  std::vector<size_t> wk(work.size());
+  for (size_t i = 0; i < work.size(); ++i) wk[i] = work[ord[i]];
+  par(wk.size(), wk, [&](size_t k) {
+    try {
+      size_t tp = 0;
+      auto polys = window_polys(db, R.target[k], p, &tp);
+      Context c = make_context(polys, tp, p);
+      Mesh m = make_mesh(c, p);
+      R.f0[k] = m.fingerprint[0]; R.f1[k] = m.fingerprint[1];
+      R.n_nodes[k] = int32_t(m.nodes.size()); R.n_tris[k] = int32_t(m.tris.size()); R.meshed[k] = 1;
+    } catch (const std::exception& e) { note_err("target " + std::to_string(R.target[k]) + ": " + e.what()); }
+  });
+  if (reuse)
+    for (size_t k = 0; k < n; ++k) {
+      size_t r = rep_of[k];
+      if (r == k) continue;
+      R.f0[k] = R.f0[r]; R.f1[k] = R.f1[r]; R.n_nodes[k] = R.n_nodes[r]; R.n_tris[k] = R.n_tris[r];
+    }
+  R.t_mesh = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+  return R;
+}
+
+}  // namespace mesh
+}  // namespace bbo
