@@ -1052,6 +1052,7 @@ struct Mesher {
   // feature sources of a cell: (vertex, local feature size); the size field grows from each at the grading
   // rate, so the interior near a short cell edge or a narrow spot is as fine as the border there
   std::vector<std::pair<Pt, double>> vsrc;
+  double vgrade = 0.3;
   double hsize(double x, double y) const {   // size field, mesh units
     double d2 = 1e300;
     for (auto& e : size_edges) d2 = std::min(d2, seg_dist2(x, y, e.first, e.second));
@@ -1059,9 +1060,9 @@ struct Mesher {
     double h = std::min(p.hmax * q, p.hmin * q + p.grade * d);
     for (auto& [v, f] : vsrc) {
       if (f >= h) continue;
-      const double dx = x - double(v.x), dy = y - double(v.y), lim = (h - f) / p.grade;
+      const double dx = x - double(v.x), dy = y - double(v.y), lim = (h - f) / vgrade;
       const double dd = dx * dx + dy * dy;
-      if (dd < lim * lim) h = std::min(h, f + p.grade * std::sqrt(dd));
+      if (dd < lim * lim) h = std::min(h, f + vgrade * std::sqrt(dd));
     }
     return h;
   }
@@ -1314,6 +1315,7 @@ struct Mesher {
   // strictly inside a triangle of the cell and outside the diametral circle of every boundary edge (the
   // boundary is fixed: it is shared with the neighbouring cells), then restore Delaunay by flips. Exact
   // integer geometry, fixed order: the same cell gives the same result everywhere.
+  double rmin_frac = 0.3;
   void refine(int rounds) {
     auto skinny = [&](const std::array<int, 3>& t) {
       for (int k = 0; k < 3; ++k) {
@@ -1342,6 +1344,11 @@ struct Mesher {
         i128 ny = bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by);
         if (d < 0) { d = -d; nx = -nx; ny = -ny; }
         const Pt P{A.x + rdiv_even(nx, d), A.y + rdiv_even(ny, d)};
+        {   // no point closer to the triangle than a fraction of the local size: stops cascades of ever
+            // smaller triangles next to a tiny border edge (it cannot be split, the border is fixed)
+          const double hs = rmin_frac * hsize(double(P.x), double(P.y));
+          if (double(len2(P, A)) < hs * hs) continue;
+        }
         bool bad = false;
         for (auto& [u, v] : bedges) {   // inside the diametral circle of a boundary edge: leave it
           const Pt &U = nodes[u], &V = nodes[v];
@@ -1526,7 +1533,11 @@ Mesh make_mesh(const Context& c, const Params& p) {
               f2 = std::min(f2, seg_dist2(double(v.x), double(v.y), a, b));
             }
             const double f = std::sqrt(f2);
-            if (f < hmax_q) src.push_back({v, std::max(f, double(q))});
+            // floor hmin/2: a jog of a few nm (where region borders meet at a triple point) or two nearly
+            // coincident cell corners do not pull the mesh down to their own size; only the triangles
+            // touching them are small
+            const double vfloor = 0.5 * p.hmin * q;
+            if (f < hmax_q) src.push_back({v, std::max({f, double(q), vfloor})});
           }
         std::sort(src.begin(), src.end());
         csrc.push_back(std::move(src));
@@ -1534,11 +1545,12 @@ Mesh make_mesh(const Context& c, const Params& p) {
       for (auto& cl : cells) add_cell(cl);
       for (auto& cl : ncells) add_cell(cl);
     }
+    const double vgrade = p.grade;
     auto vfield = [&](size_t ci, i64 X, i64 Y, i64 K) {   // at (X/K, Y/K); offsets exact, so frame independent
       double h = hmax_q;
       for (auto& [v, f] : csrc[ci]) {
         const double dx = double(X - K * v.x) / double(K), dy = double(Y - K * v.y) / double(K);
-        h = std::min(h, f + p.grade * std::sqrt(dx * dx + dy * dy));
+        h = std::min(h, f + vgrade * std::sqrt(dx * dx + dy * dy));
       }
       return h;
     };
@@ -1561,7 +1573,7 @@ Mesh make_mesh(const Context& c, const Params& p) {
           best = std::min(best, t);
         }
       }
-      return std::max(best, double(q));   // never below 1 dbu
+      return std::max(best, 0.25 * p.hmin * q);   // never below hmin/4 (3.5 nm)
     };
     auto split_fixed = [&](Pt u, Pt v) {
       // canonical split: walk from the smaller end, n = round(integral of ds / h) with h = hmin + grade * d
@@ -1576,7 +1588,9 @@ Mesh make_mesh(const Context& c, const Params& p) {
         inv += 1.0 / std::min({p.hmax * q, p.hmin * q + p.grade * dist_all(X, Y, 2 * K), thick_at(X, Y, 2 * K)});
       }
       const double len = std::sqrt(double(v.x - u.x) * double(v.x - u.x) + double(v.y - u.y) * double(v.y - u.y));
-      const i64 n = std::max<i64>(1, std::llround(len * inv / double(K)));
+      // round up from 0.2 past a whole number, so no border edge is much longer than the local size
+      // (plain rounding left a 40 nm diagonal unsplit where h was 27 nm)
+      const i64 n = std::max<i64>(1, i64(std::ceil(len * inv / double(K) - 0.2)));
       std::vector<Pt> pts;
       for (i64 k2 = 1; k2 < n; ++k2)
         pts.push_back({rdiv_even(i128(u.x) * (n - k2) + i128(v.x) * k2, n), rdiv_even(i128(u.y) * (n - k2) + i128(v.y) * k2, n)});
@@ -1609,6 +1623,7 @@ Mesh make_mesh(const Context& c, const Params& p) {
         return u.first == v.first && u.second == v.second;
       }), C.size_edges.end());
       for (auto& [v, f] : csrc[size_t(&cl - cells.data())]) C.vsrc.push_back({rel(v), f});
+      C.vgrade = vgrade;
       C.init_grid();
       std::map<Pt, int> vid;
       auto vnode = [&](const Pt& v, uint8_t k) {
