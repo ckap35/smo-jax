@@ -95,7 +95,7 @@ multiply-add); `atan2` is used only for reported statistics.
 
 Test: `python tests/test_mesh_hash.py` builds a GDS with the 10 ICCAD 2013 clips placed 6 times each at
 odd-nm positions (some across quadkey leaf-tile corners), 8 rotated/mirrored copies and one copy with a
-polygon moved 1 nm, then checks (all pass, 2026-12-14, 4-core Linux, territory mode, halo 200 nm):
+polygon moved 1 nm, then checks (all pass, 2026-12-15, 4-core Linux, territory mode with cells, halo 200 nm):
 
 - 393 targets, every one meshed independently: all 58 classes with 2+ members (341 targets, members in up to 4 different leaf tiles) have one mesh fingerprint each. (106 distinct meshes for 110 hashes: a few windows differ only where the region does not look.)
 - Node-for-node comparison of a member pair in each of the 58 classes: identical canonical nodes, triangles and flags; chip coordinates differ by exactly the translation.
