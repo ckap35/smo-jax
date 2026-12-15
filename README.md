@@ -352,7 +352,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 158 pages): design notes for an OPC engine built on this work,
+  (PDF, 165 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index (with the first
   GDS viewer, v0.1), context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
@@ -365,7 +365,8 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
   images of all 10 ICCAD 2013 clips with the Abbe source model and Koehler
   illumination, and fast multipole
   BEM for 3D
-  electromagnetics.
+  electromagnetics, and a first measured physics-aware learned model
+  apply (PyTorch unrolled solver on the BEM).
 
 ## OPC engine (work in progress)
 
