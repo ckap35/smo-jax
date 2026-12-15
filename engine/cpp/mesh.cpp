@@ -1,7 +1,7 @@
 #include <functional>
 // mesh.cpp: context hashing + deterministic advancing-front meshing. See mesh.hpp.
 //
-// Determinism rules (guide Part 17):
+// Determinism rules (guide Part 16):
 //  * Everything is built from the standard form only; chip coordinates never enter the mesher.
 //  * Node coordinates are integers on a 1/q dbu grid; every geometric decision (orientation,
 //    crossing, wedge, inside) uses exact integer arithmetic (__int128 where needed).

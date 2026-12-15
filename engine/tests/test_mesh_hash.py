@@ -1,4 +1,4 @@
-"""Same hash, same mesh: end-to-end test of hash-consistent meshing (guide Part 17).
+"""Same hash, same mesh: end-to-end test of hash-consistent meshing (guide Part 16).
 
 Builds a GDS in which the 10 ICCAD 2013 M1 clips are placed many times at scattered, odd-nm
 positions (some straddling quadkey leaf-tile boundaries), plus rotated/mirrored copies and one copy

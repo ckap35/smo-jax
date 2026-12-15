@@ -172,7 +172,7 @@ NB_MODULE(_core, m) {
 
   m.def("morton", &bbo::morton);
   m.def("quadkey", &bbo::quadkey_string, "level"_a, "x"_a, "y"_a);
-  // ---- meshing (guide Part 17: same hash, same mesh)
+  // ---- meshing (guide Part 16: same hash, same mesh)
   m.def("context_polys", [](nb::list polys, size_t target, nb::dict params) {
       auto P = rings_from(polys); auto p = params_from(params);
       return context_dict(bm::make_context(P, target, p));
