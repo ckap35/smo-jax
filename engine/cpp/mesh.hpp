@@ -85,7 +85,8 @@ std::string check_mesh(const Context& c, const Mesh& m);
 // A territory cell: label = window component it faces (-1: no other polygon within face_dist),
 // material 1 inside the target polygon, 0 outside; loops in mesh units, region on the left.
 struct Cell { int label; uint8_t material; std::vector<std::vector<Pt>> loops; };
-std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* neighbour_vertices = nullptr);
+std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* neighbour_vertices = nullptr,
+                               std::vector<Cell>* neighbour_cells = nullptr);
 std::vector<std::vector<std::vector<Pt>>> territories(const Context& c, const Params& p, int* n_ties = nullptr);
 
 // Polygons of one layer around a target, read from the layout database.

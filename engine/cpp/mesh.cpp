@@ -961,7 +961,8 @@ std::vector<Cell> cells_of(const std::vector<TRect>& R, const std::vector<TRect>
 }
 }  // namespace
 
-std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* neighbour_vertices) {
+std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* neighbour_vertices,
+                               std::vector<Cell>* neighbour_cells) {
   const i64 q = p.q, D = std::llround(p.own_dist * q), F = std::llround(p.face_dist * q);
   if (F < D) throw std::runtime_error("face_dist must be >= own_dist");
   if (c.R * q < D + F) throw std::runtime_error("territory cells need halo >= own_dist + face_dist");
@@ -979,8 +980,10 @@ std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* 
   if (neighbour_vertices)   // cell corners of the neighbours (a shared border is split at both sides' corners)
     for (int Q = 0; Q < ncomp; ++Q) {
       if (Q == tcomp || rect_gap(cb[size_t(Q)], cb[size_t(tcomp)]) > 2 * D) continue;
-      for (auto& cl : cells_of(R, cb, Q, D, F, p.hmin * q, ties, inexact))
+      for (auto& cl : cells_of(R, cb, Q, D, F, p.hmin * q, ties, inexact)) {
         for (auto& L : cl.loops) for (auto& v : L) neighbour_vertices->insert(v);
+        if (neighbour_cells) neighbour_cells->push_back(std::move(cl));
+      }
     }
   if (inexact) throw std::runtime_error("territory cell vertex off the 1/2 dbu grid (q must be even)");
   return out;
@@ -1046,11 +1049,21 @@ struct Mesher {
     each_cell(x0, y0, x1, y1, [&](size_t c) { for (int n : gnode[c]) f(n); });
   }
 
+  // feature sources of a cell: (vertex, local feature size); the size field grows from each at the grading
+  // rate, so the interior near a short cell edge or a narrow spot is as fine as the border there
+  std::vector<std::pair<Pt, double>> vsrc;
   double hsize(double x, double y) const {   // size field, mesh units
     double d2 = 1e300;
     for (auto& e : size_edges) d2 = std::min(d2, seg_dist2(x, y, e.first, e.second));
     double d = size_edges.empty() ? 1e300 : std::sqrt(d2);
-    return std::min(p.hmax * q, p.hmin * q + p.grade * d);
+    double h = std::min(p.hmax * q, p.hmin * q + p.grade * d);
+    for (auto& [v, f] : vsrc) {
+      if (f >= h) continue;
+      const double dx = x - double(v.x), dy = y - double(v.y), lim = (h - f) / p.grade;
+      const double dd = dx * dx + dy * dy;
+      if (dd < lim * lim) h = std::min(h, f + p.grade * std::sqrt(dd));
+    }
+    return h;
   }
   int add_node(const Pt& v, uint8_t k) {
     nodes.push_back(v); kind.push_back(k); fout.emplace_back(); fin.emplace_back(); fnodes_count.push_back(0);
@@ -1297,6 +1310,63 @@ struct Mesher {
       if (!flipped) return;
     }
   }
+  // Insert the circumcentre of every triangle with an angle under 30 degrees (exact test: cos^2 > 3/4), when it falls
+  // strictly inside a triangle of the cell and outside the diametral circle of every boundary edge (the
+  // boundary is fixed: it is shared with the neighbouring cells), then restore Delaunay by flips. Exact
+  // integer geometry, fixed order: the same cell gives the same result everywhere.
+  void refine(int rounds) {
+    auto skinny = [&](const std::array<int, 3>& t) {
+      for (int k = 0; k < 3; ++k) {
+        const Pt &A = nodes[t[k]], &B = nodes[t[(k + 1) % 3]], &Cc = nodes[t[(k + 2) % 3]];
+        const i128 ux = B.x - A.x, uy = B.y - A.y, vx = Cc.x - A.x, vy = Cc.y - A.y;
+        const i128 dot = ux * vx + uy * vy;
+        if (dot > 0 && dot * dot * 10000 > i128(7500) * (ux * ux + uy * uy) * (vx * vx + vy * vy)) return true;
+      }
+      return false;
+    };
+    for (int r = 0; r < rounds; ++r) {
+      std::map<std::pair<int, int>, int> ecount;
+      for (auto& t : tris) for (int k = 0; k < 3; ++k) { int u = t[k], v = t[(k + 1) % 3]; ++ecount[{std::min(u, v), std::max(u, v)}]; }
+      std::vector<std::pair<int, int>> bedges;
+      for (auto& [e, n] : ecount) if (n == 1) bedges.push_back(e);
+      std::vector<uint8_t> touched(tris.size(), 0);
+      bool any = false;
+      const size_t nt0 = tris.size();
+      for (size_t t = 0; t < nt0; ++t) {
+        if (touched[t] || !skinny(tris[t])) continue;
+        const Pt &A = nodes[tris[t][0]], &B = nodes[tris[t][1]], &Cc = nodes[tris[t][2]];
+        const i128 bx = B.x - A.x, by = B.y - A.y, cx = Cc.x - A.x, cy = Cc.y - A.y;
+        i128 d = 2 * (bx * cy - by * cx);
+        if (d == 0) continue;
+        i128 nx = cy * (bx * bx + by * by) - by * (cx * cx + cy * cy);
+        i128 ny = bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by);
+        if (d < 0) { d = -d; nx = -nx; ny = -ny; }
+        const Pt P{A.x + rdiv_even(nx, d), A.y + rdiv_even(ny, d)};
+        bool bad = false;
+        for (auto& [u, v] : bedges) {   // inside the diametral circle of a boundary edge: leave it
+          const Pt &U = nodes[u], &V = nodes[v];
+          if (i128(U.x - P.x) * (V.x - P.x) + i128(U.y - P.y) * (V.y - P.y) <= 0) { bad = true; break; }
+        }
+        if (bad) continue;
+        int loc = -1;
+        for (size_t s2 = 0; s2 < tris.size(); ++s2) {
+          const Pt &X = nodes[tris[s2][0]], &Y = nodes[tris[s2][1]], &Z = nodes[tris[s2][2]];
+          if (orient(X, Y, P) > 0 && orient(Y, Z, P) > 0 && orient(Z, X, P) > 0) { loc = int(s2); break; }
+        }
+        if (loc < 0 || (size_t(loc) < touched.size() && touched[size_t(loc)])) continue;
+        const int n = add_node(P, 0);
+        const auto T = tris[size_t(loc)];
+        const uint8_t m = tmat[size_t(loc)];
+        tris[size_t(loc)] = {T[0], T[1], n};
+        tris.push_back({T[1], T[2], n}); tmat.push_back(m);
+        tris.push_back({T[2], T[0], n}); tmat.push_back(m);
+        touched[size_t(loc)] = 1; touched.resize(tris.size(), 1);
+        any = true;
+      }
+      if (!any) return;
+      delaunay_flip();
+    }
+  }
   void smooth() {
     const size_t N = nodes.size();
     std::vector<std::vector<int>> nb(N), nt(N);
@@ -1376,7 +1446,8 @@ Mesh make_mesh(const Context& c, const Params& p) {
     // breakpoints: every vertex of every territory and of every cell of the target and of its neighbours;
     // a neighbour computes the same set on a shared border, so both split it at the same points
     std::set<Pt> bp;
-    auto cells = target_cells(c, p, &bp);
+    std::vector<Cell> ncells;
+    auto cells = target_cells(c, p, &bp, &ncells);
     for (auto& terr : T) for (auto& L : terr) for (auto& v : L) bp.insert(v);
     for (auto& cl : cells) for (auto& L : cl.loops) for (auto& v : L) bp.insert(v);
     // L-inf distance from a doubled point to the target (2x mesh units), exact
@@ -1416,6 +1487,82 @@ Mesh make_mesh(const Context& c, const Params& p) {
       }
       return double(best) / double(K);
     };
+    // Cell thickness at a border point (X/K, Y/K): over every cell (the target's and its neighbours') with an
+    // edge through the point, the distance to the nearest opposite wall (an antiparallel edge of the same cell
+    // facing it across the cell), capped at hmax. A border is split at most this finely, so a thin strip
+    // between two walls gets nodes as close as it is wide on both walls (no needles across it). Both sides
+    // of a shared border see the same two cells there, and min is order free, so they get the same value.
+    struct WEdge { Pt a, b; int dx, dy; size_t cell; };
+    std::vector<WEdge> wedges;
+    {
+      size_t ci = 0;
+      auto add_cell = [&](const Cell& cl) {
+        for (auto& L : cl.loops)
+          for (size_t i = 0; i < L.size(); ++i) {
+            const Pt a = L[i], b = L[(i + 1) % L.size()];
+            const int dx = (b.x > a.x) - (b.x < a.x), dy = (b.y > a.y) - (b.y < a.y);
+            wedges.push_back({a, b, dx, dy, ci});
+          }
+        ++ci;
+      };
+      for (auto& cl : cells) add_cell(cl);
+      for (auto& cl : ncells) add_cell(cl);
+    }
+    const double hmax_q = p.hmax * q;
+    // local feature size at each cell vertex: the shortest distance to another part of the cell boundary
+    // (incident edge lengths, and every edge not incident to the vertex), capped at hmax; a function of the
+    // cell alone, so a cell's interior field is local and both sides of a border can evaluate it
+    std::vector<std::vector<std::pair<Pt, double>>> csrc;
+    {
+      auto add_cell = [&](const Cell& cl) {
+        std::vector<std::pair<Pt, Pt>> E;
+        for (auto& L : cl.loops) for (size_t i = 0; i < L.size(); ++i) E.push_back({L[i], L[(i + 1) % L.size()]});
+        std::vector<std::pair<Pt, double>> src;
+        for (auto& L : cl.loops)
+          for (auto& v : L) {
+            double f2 = hmax_q * hmax_q;
+            for (auto& [a, b] : E) {
+              if (a == v || b == v) { f2 = std::min(f2, double(Mesher::len2(a, b))); continue; }
+              f2 = std::min(f2, seg_dist2(double(v.x), double(v.y), a, b));
+            }
+            const double f = std::sqrt(f2);
+            if (f < hmax_q) src.push_back({v, std::max(f, double(q))});
+          }
+        std::sort(src.begin(), src.end());
+        csrc.push_back(std::move(src));
+      };
+      for (auto& cl : cells) add_cell(cl);
+      for (auto& cl : ncells) add_cell(cl);
+    }
+    auto vfield = [&](size_t ci, i64 X, i64 Y, i64 K) {   // at (X/K, Y/K); offsets exact, so frame independent
+      double h = hmax_q;
+      for (auto& [v, f] : csrc[ci]) {
+        const double dx = double(X - K * v.x) / double(K), dy = double(Y - K * v.y) / double(K);
+        h = std::min(h, f + p.grade * std::sqrt(dx * dx + dy * dy));
+      }
+      return h;
+    };
+    auto thick_at = [&](i64 X, i64 Y, i64 K) {
+      double best = hmax_q;
+      const Pt Xp{X, Y};
+      for (auto& e : wedges) {
+        const Pt A{e.a.x * K, e.a.y * K}, B{e.b.x * K, e.b.y * K};
+        if (orient(A, B, Xp) != 0 || !on_seg(A, B, Xp)) continue;
+        best = std::min(best, vfield(e.cell, X, Y, K));
+        const i64 nx = -e.dy, ny = e.dx;   // inward normal (region on the left)
+        const i128 sx = i128(X) * e.dx + i128(Y) * e.dy;
+        for (auto& f : wedges) {
+          if (f.cell != e.cell || f.dx != -e.dx || f.dy != -e.dy) continue;
+          const i128 off = (i128(f.a.x) * K - X) * nx + (i128(f.a.y) * K - Y) * ny;
+          if (off <= 0) continue;
+          const i128 sa = (i128(f.a.x) * e.dx + i128(f.a.y) * e.dy) * K, sb = (i128(f.b.x) * e.dx + i128(f.b.y) * e.dy) * K;
+          if (sx < std::min(sa, sb) || sx > std::max(sa, sb)) continue;
+          const double t = double(off) / (double(K) * std::sqrt(double(nx * nx + ny * ny)));
+          best = std::min(best, t);
+        }
+      }
+      return std::max(best, double(q));   // never below 1 dbu
+    };
     auto split_fixed = [&](Pt u, Pt v) {
       // canonical split: walk from the smaller end, n = round(integral of ds / h) with h = hmin + grade * d
       // (d = exact L-inf distance to the nearest polygon, sampled at 16 midpoints), so the border follows the
@@ -1426,7 +1573,7 @@ Mesh make_mesh(const Context& c, const Params& p) {
       double inv = 0;
       for (i64 k = 0; k < K; ++k) {
         const i64 X = u.x * (2 * K - 2 * k - 1) + v.x * (2 * k + 1), Y = u.y * (2 * K - 2 * k - 1) + v.y * (2 * k + 1);
-        inv += 1.0 / std::min(p.hmax * q, p.hmin * q + p.grade * dist_all(X, Y, 2 * K));
+        inv += 1.0 / std::min({p.hmax * q, p.hmin * q + p.grade * dist_all(X, Y, 2 * K), thick_at(X, Y, 2 * K)});
       }
       const double len = std::sqrt(double(v.x - u.x) * double(v.x - u.x) + double(v.y - u.y) * double(v.y - u.y));
       const i64 n = std::max<i64>(1, std::llround(len * inv / double(K)));
@@ -1461,6 +1608,7 @@ Mesh make_mesh(const Context& c, const Params& p) {
       C.size_edges.erase(std::unique(C.size_edges.begin(), C.size_edges.end(), [](const auto& u, const auto& v) {
         return u.first == v.first && u.second == v.second;
       }), C.size_edges.end());
+      for (auto& [v, f] : csrc[size_t(&cl - cells.data())]) C.vsrc.push_back({rel(v), f});
       C.init_grid();
       std::map<Pt, int> vid;
       auto vnode = [&](const Pt& v, uint8_t k) {
@@ -1486,6 +1634,9 @@ Mesh make_mesh(const Context& c, const Params& p) {
         }
       C.run();
       C.delaunay_flip();
+      C.smooth();
+      C.delaunay_flip();
+      C.refine(8);
       C.smooth();
       C.delaunay_flip();
       M.steps += C.steps;
