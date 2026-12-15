@@ -34,6 +34,7 @@ struct Params {
   double hmax = 42;
   double grade = 0.3;
   double own_dist = 80;    // territory: points closer to the target than to any other polygon, up to own_dist (L-inf)
+  double snap_dist = 4;    // territory: ends of a region-border edge this short or shorter (dbu) merge into one point
   double face_dist = 100;  // territory cells: the part of the territory whose next-nearest polygon Q lies within
                            // face_dist is meshed as its own cell "facing Q" (needs halo >= own_dist + face_dist;
                            // 2 * face_dist <= halo makes the cells facing a target a function of its window)

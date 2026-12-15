@@ -1,3 +1,4 @@
+#include <functional>
 // mesh.cpp: context hashing + deterministic advancing-front meshing. See mesh.hpp.
 //
 // Determinism rules (guide Part 17):
@@ -1457,6 +1458,142 @@ Mesh make_mesh(const Context& c, const Params& p) {
     auto cells = target_cells(c, p, &bp, &ncells);
     for (auto& terr : T) for (auto& L : terr) for (auto& v : L) bp.insert(v);
     for (auto& cl : cells) for (auto& L : cl.loops) for (auto& v : L) bp.insert(v);
+    // Snap small jogs. First every loop (cells, neighbour cells, territories) gets each breakpoint on its
+    // edges as a vertex. Then the two ends of every loop edge no longer than snap_dist are joined into one
+    // group (only edges: points that are merely near each other but not joined by a border stay apart, so a
+    // group depends only on the borders through it, which both sides of a shared border see alike). A group
+    // moves to the centre of its bounding box: unchanged by any rotation or mirror, and exact (all corners lie
+    // on the 1/2 dbu grid = even mesh units). Points on a polygon outline never move (a group holding one
+    // goes to it; a group holding two or more, or wider than 2 * snap_dist, is left alone).
+    {
+      auto insert_bp = [&](std::vector<std::vector<Pt>>& loops) {
+        for (auto& L : loops) {
+          std::vector<Pt> M;
+          for (size_t i = 0; i < L.size(); ++i) {
+            const Pt a = L[i], b = L[(i + 1) % L.size()];
+            M.push_back(a);
+            std::vector<Pt> on;
+            for (auto it = bp.lower_bound(std::min(a, b)); it != bp.end() && !(std::max(a, b) < *it); ++it)
+              if (!(*it == a) && !(*it == b) && orient(a, b, *it) == 0 && on_seg(a, b, *it)) on.push_back(*it);
+            std::sort(on.begin(), on.end(), [&](const Pt& u, const Pt& v) { return Mesher::len2(a, u) < Mesher::len2(a, v); });
+            M.insert(M.end(), on.begin(), on.end());
+          }
+          L = std::move(M);
+        }
+      };
+      for (auto& cl : cells) insert_bp(cl.loops);
+      for (auto& cl : ncells) insert_bp(cl.loops);
+      for (auto& terr : T) insert_bp(terr);
+    }
+    if (p.snap_dist > 0) {
+      const i64 sd = std::llround(p.snap_dist * q);
+      std::map<Pt, Pt> par;
+      std::function<Pt(const Pt&)> find = [&](const Pt& v) -> Pt {
+        auto it = par.find(v);
+        if (it == par.end() || it->second == v) return v;
+        const Pt r = find(it->second); par[v] = r; return r;
+      };
+      auto unite = [&](const Pt& u, const Pt& v) {
+        par.emplace(u, u); par.emplace(v, v);
+        const Pt a = find(u), b = find(v);
+        if (a == b) return;
+        if (b < a) par[a] = b; else par[b] = a;
+      };
+      auto edges_of = [&](const std::vector<std::vector<Pt>>& loops) {
+        for (auto& L : loops)
+          for (size_t i = 0; i < L.size(); ++i)
+            if (Mesher::len2(L[i], L[(i + 1) % L.size()]) <= sd * sd) unite(L[i], L[(i + 1) % L.size()]);
+      };
+      for (auto& terr : T) edges_of(terr);   // region (Voronoi) borders only, not the cell cuts inside a region
+      std::vector<std::pair<Pt, Pt>> outl;
+      for (auto& L : c.loops)
+        for (size_t i = 0; i < L.size(); ++i) outl.push_back({{L[i].x * q, L[i].y * q}, {L[(i + 1) % L.size()].x * q, L[(i + 1) % L.size()].y * q}});
+      auto on_poly = [&](const Pt& v) {
+        for (auto& [a, b] : outl) if (orient(a, b, v) == 0 && on_seg(a, b, v)) return true;
+        return false;
+      };
+      std::map<Pt, std::vector<Pt>> grp;
+      for (auto& [v, r] : par) grp[find(v)].push_back(v);
+      std::map<Pt, Pt> snap;
+      for (auto& [r, mem] : grp) {
+        if (mem.size() < 2) continue;
+        i64 x0 = INT64_MAX, y0 = INT64_MAX, x1 = INT64_MIN, y1 = INT64_MIN;
+        std::vector<Pt> fixed;
+        for (auto& v : mem) {
+          x0 = std::min(x0, v.x); y0 = std::min(y0, v.y); x1 = std::max(x1, v.x); y1 = std::max(y1, v.y);
+          if (on_poly(v)) fixed.push_back(v);
+        }
+        if (x1 - x0 > 2 * sd || y1 - y0 > 2 * sd || fixed.size() > 1) continue;
+        if ((x0 + x1) % 2 != 0 || (y0 + y1) % 2 != 0) throw std::runtime_error("snap: corner off the 1/2 dbu grid");
+        const Pt to = fixed.empty() ? Pt{(x0 + x1) / 2, (y0 + y1) / 2} : fixed[0];
+        // skip the group if moving it would leave a sliver: any loop through it getting a corner under 10
+        // degrees next to the moved point (exact test), e.g. a corner of another cell that stays put nearby
+        std::set<Pt> ms(mem.begin(), mem.end());
+        bool ok = true;
+        auto check_loops = [&](const std::vector<std::vector<Pt>>& loops) {
+          for (auto& L : loops) {
+            bool hit = false;
+            for (auto& v : L) if (ms.count(v)) { hit = true; break; }
+            if (!hit) continue;
+            std::vector<Pt> M;
+            for (auto& v : L) { const Pt w = ms.count(v) ? to : v; if (M.empty() || !(M.back() == w)) M.push_back(w); }
+            while (M.size() > 1 && M.front() == M.back()) M.pop_back();
+            if (M.size() < 3) continue;
+            for (size_t i = 0; i < M.size() && ok; ++i) {
+              const Pt &A = M[(i + M.size() - 1) % M.size()], &B = M[i], &C = M[(i + 1) % M.size()];
+              if (!(A == to || B == to || C == to)) continue;
+              if (A == C) continue;   // a spike: removed later
+              const i128 ux = A.x - B.x, uy = A.y - B.y, vx = C.x - B.x, vy = C.y - B.y;
+              const i128 dot = ux * vx + uy * vy, cr = ux * vy - uy * vx;
+              // angle < 10 deg  <=>  dot > 0 and cr^2 < tan^2(10) dot^2  (tan^2 10 deg = 0.0311)
+              if (dot > 0 && cr * cr * 10000 < dot * dot * 311) ok = false;
+            }
+            if (!ok) return;
+          }
+        };
+        for (auto& cl : cells) if (ok) check_loops(cl.loops);
+        for (auto& cl : ncells) if (ok) check_loops(cl.loops);
+        for (auto& terr : T) if (ok) check_loops(terr);
+        if (!ok) continue;
+        for (auto& v : mem) if (!(v == to)) snap[v] = to;
+      }
+      if (!snap.empty()) {
+        auto fix_loops = [&](std::vector<std::vector<Pt>>& loops) {
+          std::vector<std::vector<Pt>> out;
+          for (auto& L : loops) {
+            std::vector<Pt> M = L;
+            for (auto& v : M) { auto it = snap.find(v); if (it != snap.end()) v = it->second; }
+            // drop repeated points and back-and-forth spikes (a -> b -> a)
+            bool ch = true;
+            while (ch && M.size() >= 3) {
+              ch = false;
+              std::vector<Pt> N;
+              for (size_t i = 0; i < M.size(); ++i) if (!(M[i] == M[(i + 1) % M.size()])) N.push_back(M[i]);
+              if (N.size() != M.size()) ch = true;
+              M = N;
+              for (size_t i = 0; M.size() >= 3 && i < M.size(); ++i)
+                if (M[(i + M.size() - 1) % M.size()] == M[(i + 1) % M.size()]) {
+                  const size_t j = (i + 1) % M.size();
+                  if (j > i) { M.erase(M.begin() + long(j)); M.erase(M.begin() + long(i)); }
+                  else { M.erase(M.begin() + long(i)); M.erase(M.begin() + long(j)); }
+                  ch = true; break;
+                }
+            }
+            if (M.size() >= 3 && area2(M) != 0) out.push_back(std::move(M));
+          }
+          loops = std::move(out);
+        };
+        for (auto& cl : cells) fix_loops(cl.loops);
+        for (auto& cl : ncells) fix_loops(cl.loops);
+        for (auto& terr : T) fix_loops(terr);
+        cells.erase(std::remove_if(cells.begin(), cells.end(), [](const Cell& x) { return x.loops.empty(); }), cells.end());
+        ncells.erase(std::remove_if(ncells.begin(), ncells.end(), [](const Cell& x) { return x.loops.empty(); }), ncells.end());
+        std::set<Pt> nbp;
+        for (auto& v : bp) { auto it = snap.find(v); nbp.insert(it == snap.end() ? v : it->second); }
+        bp = std::move(nbp);
+      }
+    }
+    domain = T[0];
     // L-inf distance from a doubled point to the target (2x mesh units), exact
     int tcomp = -1, ncomp = 0;
     std::vector<TRect> TR = material_rects(c, q, tcomp, ncomp);
@@ -1560,11 +1697,14 @@ Mesh make_mesh(const Context& c, const Params& p) {
       for (auto& e : wedges) {
         const Pt A{e.a.x * K, e.a.y * K}, B{e.b.x * K, e.b.y * K};
         if (orient(A, B, Xp) != 0 || !on_seg(A, B, Xp)) continue;
+        const bool exact_dir = e.a.x == e.b.x || e.a.y == e.b.y || std::llabs(e.b.x - e.a.x) == std::llabs(e.b.y - e.a.y);
         best = std::min(best, vfield(e.cell, X, Y, K));
+        if (!exact_dir) continue;   // a slanted (snapped) edge has no opposite wall in this sense
         const i64 nx = -e.dy, ny = e.dx;   // inward normal (region on the left)
         const i128 sx = i128(X) * e.dx + i128(Y) * e.dy;
         for (auto& f : wedges) {
           if (f.cell != e.cell || f.dx != -e.dx || f.dy != -e.dy) continue;
+          if (!(f.a.x == f.b.x || f.a.y == f.b.y || std::llabs(f.b.x - f.a.x) == std::llabs(f.b.y - f.a.y))) continue;
           const i128 off = (i128(f.a.x) * K - X) * nx + (i128(f.a.y) * K - Y) * ny;
           if (off <= 0) continue;
           const i128 sa = (i128(f.a.x) * e.dx + i128(f.a.y) * e.dy) * K, sb = (i128(f.b.x) * e.dx + i128(f.b.y) * e.dy) * K;
@@ -1597,6 +1737,31 @@ Mesh make_mesh(const Context& c, const Params& p) {
       if (flip) std::reverse(pts.begin(), pts.end());
       return pts;
     };
+    // The region a target meshes is the polygon through its border nodes. Where snapping made a border
+    // edge slanted (not horizontal, vertical or 45 degrees), its split nodes are rounded to the grid and
+    // sit just off the straight edge, so the domain is rebuilt through the same nodes (both neighbours
+    // compute them identically, so the regions still tile the chip with no gap or overlap).
+    {
+      std::vector<std::vector<Pt>> D2;
+      for (auto& L : domain) {
+        std::vector<Pt> M;
+        for (size_t i = 0; i < L.size(); ++i) {
+          const Pt a = L[i], b = L[(i + 1) % L.size()];
+          std::vector<Pt> cut{a, b};
+          for (auto it = bp.lower_bound(std::min(a, b)); it != bp.end() && !(std::max(a, b) < *it); ++it)
+            if (orient(a, b, *it) == 0 && on_seg(a, b, *it) && !(*it == a) && !(*it == b)) cut.push_back(*it);
+          std::sort(cut.begin(), cut.end(), [&](const Pt& u, const Pt& v) { return Mesher::len2(a, u) < Mesher::len2(a, v); });
+          for (size_t k = 0; k + 1 < cut.size(); ++k) {
+            M.push_back(cut[k]);
+            const bool slant = cut[k].x != cut[k + 1].x && cut[k].y != cut[k + 1].y &&
+                               std::llabs(cut[k + 1].x - cut[k].x) != std::llabs(cut[k + 1].y - cut[k].y);
+            if (slant) for (auto& w : split_fixed(cut[k], cut[k + 1])) M.push_back(w);
+          }
+        }
+        D2.push_back(std::move(M));
+      }
+      domain = std::move(D2);
+    }
     const i64 marg = i64(std::ceil((p.hmax - p.hmin) / p.grade)) * q + q;   // size-field reach
     std::map<Pt, int> gid;
     // every cell is meshed alone, by its own front, in its own frame (origin at its lower-left bounding

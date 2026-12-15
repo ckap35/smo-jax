@@ -38,6 +38,7 @@ static bm::Params params_from(nb::dict d) {
     else if (key == "grade") p.grade = nb::cast<double>(v);
     else if (key == "own_dist") p.own_dist = nb::cast<double>(v);
     else if (key == "face_dist") p.face_dist = nb::cast<double>(v);
+    else if (key == "snap_dist") p.snap_dist = nb::cast<double>(v);
     else if (key == "smooth_iters") p.smooth_iters = nb::cast<int>(v);
     else if (key == "territory") p.territory = nb::cast<bool>(v);
     else throw nb::value_error(("unknown mesh parameter: " + key).c_str());
