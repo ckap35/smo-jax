@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <set>
 #include <vector>
 
 namespace bbo {
@@ -33,6 +34,9 @@ struct Params {
   double hmax = 42;
   double grade = 0.3;
   double own_dist = 80;    // territory: points closer to the target than to any other polygon, up to own_dist (L-inf)
+  double face_dist = 100;  // territory cells: the part of the territory whose next-nearest polygon Q lies within
+                           // face_dist is meshed as its own cell "facing Q" (needs halo >= own_dist + face_dist;
+                           // 2 * face_dist <= halo makes the cells facing a target a function of its window)
   bool territory = true;   // true: mesh only the target's territory, borders shared exactly with the neighbours
                            // false: mesh the whole window (overlaps the neighbours' meshes; v0.1 behaviour)
   int smooth_iters = 6;    // Laplacian smoothing rounds (Gauss-Seidel in node order, boundary fixed)
@@ -78,6 +82,10 @@ std::vector<std::array<double, 2>> nodes_to_chip(const Context& c, const Mesh& m
 std::string check_mesh(const Context& c, const Mesh& m);
 // Territories (mesh units, region on the left) of every merged polygon whose box is within 2*own_dist of the
 // target's box; element 0 is the target's own. Used by make_mesh; exposed for tests and drawing.
+// A territory cell: label = window component it faces (-1: no other polygon within face_dist),
+// material 1 inside the target polygon, 0 outside; loops in mesh units, region on the left.
+struct Cell { int label; uint8_t material; std::vector<std::vector<Pt>> loops; };
+std::vector<Cell> target_cells(const Context& c, const Params& p, std::set<Pt>* neighbour_vertices = nullptr);
 std::vector<std::vector<std::vector<Pt>>> territories(const Context& c, const Params& p, int* n_ties = nullptr);
 
 // Polygons of one layer around a target, read from the layout database.

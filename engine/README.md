@@ -71,6 +71,7 @@ with the same context hash get the same mesh, node for node, wherever they sit o
 | Context | window = target bbox + `halo` (default 200 nm), the layer's polygons in it merged (Manhattan, exact), outlines traced with material on the left, anchored at the target's lower-left corner, each loop started at its lowest-left corner, loops sorted; optional fold over the 8 rotations/mirrors (`fold_orient=True`, only for symmetric sources). The integer list is hashed (128-bit MurmurHash3). |
 | Mesh | advancing front (guide Part 14) built only from that standard form: integer coordinates on a 1/q nm grid (q = 4, 0.25 nm), exact integer predicates, shortest front edge first with node-number tie-breaks, best-shaped candidate by an exact integer quality, size field h = min(42, 14 + 0.3 d) nm, 6 rounds of integer Laplacian smoothing, nodes renumbered canonically (by y, then x). |
 | Territory (default) | the target meshes only its own region: the points closer to it than to any other polygon (L-inf gap first, Euclidean order on ties) and at most 80 nm (`own_dist`) away. All region borders lie on lines x = k/2, y = k/2, x +- y = k nm, so they are computed exactly (convex pieces clipped by exact integer half-planes, joined by exact edge cancellation). Both neighbours compute a shared border from the same geometry and split it by the same rule (piece count from its length and its exact distance to the target, points rounded half to even), so neighbouring meshes meet node for node: one mesh, no overlap, no gap. Needs `halo >= 2 * own_dist`. `territory=False` is the old mode (each target meshes its whole window alone). |
+| Cells | each region is split into cells that depend only on nearby geometry: the part facing each neighbour Q (Q is the nearest polygon after the target and within `face_dist` = 100 nm), the rest, each split into material and open. Thin strips (narrower than hmin/2) are moved to the neighbouring cell. Every cell is meshed by its own front in its own frame, with canonical nodes on its border, so a cell with the same shape and surroundings gets the same mesh wherever it is. For a target, the cells of a neighbour that face it depend only on the target's window (2 x face_dist <= halo): a long neighbour's mesh within 100 nm of the target is the same whatever the neighbour does outside the window. |
 | Output | nodes (canonical frame), CCW triangles, material flag per triangle, edge/window/border flags, the meshed region (`domain`), chip coordinates, a 128-bit mesh fingerprint, and exact checks. |
 | Layout | phase 1 hashes every target in parallel; equal hashes form a class whose representative (miss) is the smallest polygon index, i.e. the smallest quadkey; phase 2 meshes one target per class (or all, `reuse=False`). |
 
@@ -102,10 +103,16 @@ polygon moved 1 nm, then checks (all pass, 2026-12-14, 4-core Linux, territory m
 - Exact checks on all 110 class meshes: positive triangles, conforming edges, triangle areas sum exactly to the region and polygon areas.
 - `fold_orient=True`: the 59 targets of the rotated/mirrored copies share the original's hash, and their chip meshes are exactly the original mesh rotated/mirrored.
 - A 1 nm move of one polygon changes the hash of the 7 targets whose window sees it (5 of their meshes change) and neither hash nor mesh of the other 3.
-- One mesh over the chip: the 393 target meshes placed on the chip (314,704 triangles) have no directed edge twice, every edge between two regions is matched by the neighbour, and the triangle area equals the area of the union of the regions (no overlap, no gap); 0 exact distance ties.
-- 121 to 2564 nodes per mesh (median 308); all 393 targets in 3.2 s on 4 threads; smallest angle 4.2 degrees.
+- One mesh over the chip: the 393 target meshes placed on the chip (330,822 triangles) have no directed edge twice, every edge between two regions is matched by the neighbour, and the triangle area equals the area of the union of the regions (no overlap, no gap); 0 exact distance ties.
+- Ambit case (a small target with a long neighbour entering its window, the neighbour 0.5 um long in one layout and 5.35 um in the other; 3 placements): the target's mesh is identical, and so is every triangle of the neighbour's mesh within 100 nm of the target (209-228 triangles each), although the neighbour's hash differs.
+- 146 to 2701 nodes per mesh (median 321); all 393 targets in 17.5 s on 4 threads; smallest angle 3.4 degrees (7 of 79k triangles under 5 degrees).
+
+![Ambit case: same mesh near the target](docs/ambit_case.png)
 
 Limits (v0.1): merging is Manhattan only (non-Manhattan polygons raise an error); one layer per
 context; tiny steps in region borders (under 1 nm, where diagonal and straight borders meet) give the
-smallest angles; region building is ~5x slower than the old window mesh (not optimised); same-mesh across machines relies on
+smallest angles; building regions and cells (including the neighbours' cell corners, to split shared
+borders) is ~30x slower than the old window mesh (not optimised); the part of a neighbour's region that
+faces no polygon within 100 nm is one cell along its whole length, so it can differ near the edge of the
+window; same-mesh across machines relies on
 IEEE double arithmetic and was checked on two compilers on x86-64, not yet on ARM (Apple silicon).

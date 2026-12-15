@@ -37,6 +37,7 @@ static bm::Params params_from(nb::dict d) {
     else if (key == "hmax") p.hmax = nb::cast<double>(v);
     else if (key == "grade") p.grade = nb::cast<double>(v);
     else if (key == "own_dist") p.own_dist = nb::cast<double>(v);
+    else if (key == "face_dist") p.face_dist = nb::cast<double>(v);
     else if (key == "smooth_iters") p.smooth_iters = nb::cast<int>(v);
     else if (key == "territory") p.territory = nb::cast<bool>(v);
     else throw nb::value_error(("unknown mesh parameter: " + key).c_str());
@@ -211,6 +212,19 @@ NB_MODULE(_core, m) {
         tl.append(ll);
       }
       return tl;
+    }, "db"_a, "target"_a, "params"_a = nb::dict());
+  m.def("cells_target", [](const bbo::Database& db, uint64_t target, nb::dict params) {
+      auto p = params_from(params);
+      p.territory = true;
+      std::vector<bm::Cell> C;
+      { nb::gil_scoped_release r; size_t tp = 0; auto P = bm::window_polys(db, target, p, &tp); auto c = bm::make_context(P, tp, p); C = bm::target_cells(c, p); }
+      nb::list out;   // (label, material, loops) in the standard frame, mesh units
+      for (auto& cl : C) {
+        nb::list ll;
+        for (auto& L : cl.loops) { std::vector<int64_t> xy; for (auto& v : L) { xy.push_back(v.x); xy.push_back(v.y); } ll.append(np_mat(xy, 2)); }
+        out.append(nb::make_tuple(cl.label, int(cl.material), ll));
+      }
+      return out;
     }, "db"_a, "target"_a, "params"_a = nb::dict());
   m.def("mesh_layout", [](const bbo::Database& db, int layer, nb::dict params, int threads, bool reuse, uint64_t seed, int64_t max_targets) {
       auto p = params_from(params);

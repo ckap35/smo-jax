@@ -17,7 +17,10 @@ with a single polygon moved by 1 nm. Loads it through the layout database (bbo.o
      sees the moved polygon, and of no others;
   G  puts every target's mesh on the chip and checks that together they form one mesh: no directed
      edge appears twice, every edge between two territories is matched by the neighbour's mesh, and
-     the triangle area equals the area of the union of the territories (no overlap, no gap).
+     the triangle area equals the area of the union of the territories (no overlap, no gap);
+  H  the "ambit" case: a small target with a long neighbour entering its window, the neighbour short
+     in one layout and 5 um long in the other: the target's mesh is identical, and so is every
+     triangle of the neighbour's mesh within face_dist (100 nm) of the target.
 
 Run:  python tests/test_mesh_hash.py [out_dir]     (needs the built bbo package on sys.path)
 """
@@ -284,6 +287,38 @@ try:
     check(abs(U.area * 2 - tri_area2) < 1e-6, f"G: triangle area = area of the union of all territories ({tri_area2 / 2 / 16:,.0f} nm2): no overlap and no gap")
 except ImportError:
     print("SKIP G: shapely not installed (pip install shapely) for the union-area and outer-edge checks")
+
+# ------------------------------------------------------------------ H: ambit case (long neighbour)
+S_ = [(200, 300), (500, 300), (500, 340), (200, 340)]
+def bar_(x0, y0=200, x1=350):
+    return [(x0, y0), (x1, y0), (x1, y0 + 40), (x0, y0 + 40)]
+
+
+def near_tris(m, box, r):
+    X = np.rint(m["nodes_chip"] * m["q"]).astype(np.int64)
+    q_ = m["q"]
+    out = set()
+    for t in m["tris"]:
+        p = X[t]
+        gx = np.maximum(np.maximum(box[0] * q_ - p[:, 0], p[:, 0] - box[2] * q_), 0)
+        gy = np.maximum(np.maximum(box[1] * q_ - p[:, 1], p[:, 1] - box[3] * q_), 0)
+        if (np.maximum(gx, gy) <= r * q_).all():
+            out.add(tuple(sorted(map(tuple, p))))
+    return out
+
+
+h_ok, h_cases = True, 0
+for y0, x1 in ((200, 350), (190, 420), (380, 300)):          # below, below-overlapping, above the target
+    ms, mb = [], []
+    for x0 in (-150, -5000):
+        P = [S_, bar_(x0, y0, x1)]
+        ms.append(bm.mesh_polygons(P, 0, halo=HALO)); mb.append(bm.mesh_polygons(P, 1, halo=HALO))
+    same_t = ms[0]["hash"] == ms[1]["hash"] and ms[0]["fingerprint"] == ms[1]["fingerprint"]
+    a, b = near_tris(mb[0], (200, 300, 500, 340), 100), near_tris(mb[1], (200, 300, 500, 340), 100)
+    h_ok &= same_t and a == b and len(a) > 0 and mb[0]["hash"] != mb[1]["hash"]
+    h_cases += 1
+    print(f"   ambit case {h_cases}: target same mesh {same_t}; neighbour (different hash) triangles within 100 nm of the target: {len(a)} vs {len(b)}, identical {len(a & b)}")
+check(h_ok, f"H: in {h_cases} ambit cases the target's mesh and the long neighbour's mesh within 100 nm of the target are identical whether the neighbour is 0.5 or 5 um long")
 
 # ------------------------------------------------------------------ summary
 summary = {

@@ -16,7 +16,11 @@ between territories lie on lines x = k/2, y = k/2, x +- y = k (dbu), so they are
 Both neighbours compute a shared border from the same exact geometry and split it with the same
 canonical rule (piece count from length and distance, points rounded half to even), so the meshes of
 neighbouring targets join edge for edge into one mesh with no overlap and no gap. Needs
-halo >= 2 * own_dist. territory=False gives the old mode: each target meshes its whole window alone.
+halo >= 2 * own_dist. Each territory is split into cells that depend only on nearby geometry (the part
+facing each neighbour within face_dist, the rest; material and open); every cell is meshed alone in its
+own frame, so a long neighbour's mesh near a target does not depend on how far the neighbour reaches
+outside the target's window (needs halo >= own_dist + face_dist, and 2 * face_dist <= halo for that
+guarantee). territory=False gives the old mode: each target meshes its whole window alone.
 
 Mesh dict keys: hash, orient, anchor, shift, R, w, h, loops, q, nodes (canonical frame, int, units
 1/q dbu), tris (CCW), tri_material, node_kind (bit0 polygon edge, bit1 window edge, bit2 territory border), owned,
@@ -25,11 +29,11 @@ of the meshed region, mesh units), check ('' = passed the exact checks: positive
 conforming edges, triangle areas equal the domain and material areas).
 
 Parameters (keyword arguments, dbu): halo=200, fold_orient=False, q=4, hmin=14, hmax=42, grade=0.3,
-own_dist=80, territory=True, smooth_iters=6.
+own_dist=80, face_dist=100, territory=True, smooth_iters=6.
 """
 from . import _core
 
-__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "context_target", "territories_target", "mesh_layout"]
+__all__ = ["mesh_polygons", "context_polygons", "mesh_target", "context_target", "territories_target", "cells_target", "mesh_layout"]
 
 
 def _db(layout):
@@ -60,6 +64,12 @@ def territories_target(layout, poly_index, **params):
     """Territories (regions) of the target and of its neighbours as seen from its window: a list, target
     first, of lists of loops (k x 2 int arrays, mesh units in the standard frame, as mesh_target's domain)."""
     return _core.territories_target(_db(layout), int(poly_index), params)
+
+
+def cells_target(layout, poly_index, **params):
+    """Cells of the target's territory: list of (label, material, loops); label = window component it
+    faces (-1: none within face_dist), loops as k x 2 int arrays in mesh units, standard frame."""
+    return _core.cells_target(_db(layout), int(poly_index), params)
 
 
 def mesh_layout(layout, layer=0, threads=1, reuse=True, seed=0, max_targets=-1, **params):
