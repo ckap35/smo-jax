@@ -176,6 +176,19 @@ NB_MODULE(_core, m) {
       auto P = rings_from(polys); auto p = params_from(params);
       return context_dict(bm::make_context(P, target, p));
     }, "polys"_a, "target"_a, "params"_a = nb::dict());
+  m.def("cells_polys", [](nb::list polys, size_t target, nb::dict params) {
+      auto P = rings_from(polys); auto p = params_from(params);
+      p.territory = true;
+      auto c = bm::make_context(P, target, p);
+      auto C = bm::target_cells(c, p);
+      nb::list out;   // (label, material, loops) in the standard frame, mesh units; plus the frame placement
+      for (auto& cl : C) {
+        nb::list ll;
+        for (auto& L : cl.loops) { std::vector<int64_t> xy; for (auto& v : L) { xy.push_back(v.x); xy.push_back(v.y); } ll.append(np_mat(xy, 2)); }
+        out.append(nb::make_tuple(cl.label, int(cl.material), ll));
+      }
+      return nb::make_tuple(out, nb::make_tuple(c.ax, c.ay), nb::make_tuple(c.sx, c.sy));
+    }, "polys"_a, "target"_a, "params"_a = nb::dict());
   m.def("mesh_polys", [](nb::list polys, size_t target, nb::dict params) {
       auto P = rings_from(polys); auto p = params_from(params);
       bm::Context c; bm::Mesh me;

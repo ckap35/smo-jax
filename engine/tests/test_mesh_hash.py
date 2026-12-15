@@ -20,7 +20,7 @@ with a single polygon moved by 1 nm. Loads it through the layout database (bbo.o
      the triangle area equals the area of the union of the territories (no overlap, no gap);
   H  the "ambit" case: a small target with a long neighbour entering its window, the neighbour short
      in one layout and 5 um long in the other: the target's mesh is identical, and so is every
-     triangle of the neighbour's mesh within face_dist (100 nm) of the target.
+     triangle of the neighbour's mesh whose centroid lies within face_dist (100 nm) of the target.
 
 Run:  python tests/test_mesh_hash.py [out_dir]     (needs the built bbo package on sys.path)
 """
@@ -300,9 +300,10 @@ def near_tris(m, box, r):
     out = set()
     for t in m["tris"]:
         p = X[t]
-        gx = np.maximum(np.maximum(box[0] * q_ - p[:, 0], p[:, 0] - box[2] * q_), 0)
-        gy = np.maximum(np.maximum(box[1] * q_ - p[:, 1], p[:, 1] - box[3] * q_), 0)
-        if (np.maximum(gx, gy) <= r * q_).all():
+        c3 = p.sum(0)   # 3 x centroid
+        gx = max(box[0] * q_ * 3 - c3[0], c3[0] - box[2] * q_ * 3, 0)
+        gy = max(box[1] * q_ * 3 - c3[1], c3[1] - box[3] * q_ * 3, 0)
+        if max(gx, gy) < r * q_ * 3:   # centroid closer than r (L-inf) to the target's box
             out.add(tuple(sorted(map(tuple, p))))
     return out
 

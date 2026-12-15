@@ -744,10 +744,24 @@ std::vector<Cell> split_components(const std::vector<Cell>& in) {
   }
   return out;
 }
-// Merge every thin cell (mean width 2 * area / perimeter below hmin / 2) into the neighbouring cell of the
-// same material with which it shares the longest border. Exact geometry, fixed order: same result wherever
+// true if region loops A and B share at least one point (A's vertices on B's edges or vice versa)
+bool loops_touch(const std::vector<std::vector<Pt>>& A, const std::vector<std::vector<Pt>>& B) {
+  auto on = [](const std::vector<std::vector<Pt>>& X, const Pt& v) {
+    for (auto& L : X)
+      for (size_t i = 0; i < L.size(); ++i) {
+        const Pt a = L[i], b = L[(i + 1) % L.size()];
+        if (orient(a, b, v) == 0 && on_seg(a, b, v)) return true;
+      }
+    return false;
+  };
+  for (auto& L : A) for (auto& v : L) if (on(B, v)) return true;
+  for (auto& L : B) for (auto& v : L) if (on(A, v)) return true;
+  return false;
+}
+// Merge every small thin cell (mean width 2 * area / perimeter below hmin / 2) into the neighbouring
+// facing cell (never the rest cell) of the same material with which it shares the longest border. Exact geometry, fixed order: same result wherever
 // the same cells are built.
-std::vector<Cell> merge_thin(std::vector<Cell> cells, double hmin_q) {
+std::vector<Cell> merge_thin(std::vector<Cell> cells, double hmin_q, const std::vector<std::vector<Pt>>& outer) {
   std::set<std::vector<Pt>, bool (*)(const std::vector<Pt>&, const std::vector<Pt>&)> stuck(loop_less);
   for (;;) {
     std::sort(cells.begin(), cells.end(), [](const Cell& a, const Cell& b) { return loop_less(a.loops[0], b.loops[0]); });
@@ -756,14 +770,17 @@ std::vector<Cell> merge_thin(std::vector<Cell> cells, double hmin_q) {
       if (stuck.count(cells[i].loops[0])) continue;
       i128 a = 0;
       for (auto& L : cells[i].loops) a += area2(L);
-      if (double(a) / perim(cells[i].loops) < 0.5 * hmin_q) thin = int(i);   // area2 / perim = 2A / P
+      const BBox bb = bbox_of(cells[i].loops[0]);
+      // only small cells (so the decision is local), mean width 2A/P under hmin/2
+      if (std::max(bb.x1 - bb.x0, bb.y1 - bb.y0) <= 12 * hmin_q && double(a) / perim(cells[i].loops) < 0.5 * hmin_q &&
+          !loops_touch(cells[i].loops, outer)) thin = int(i);
     }
     if (thin < 0) return cells;
     const Cell& t = cells[size_t(thin)];
     const double pt = perim(t.loops);
     int best = -1; double bshare = 0;
     for (size_t j = 0; j < cells.size(); ++j) {
-      if (int(j) == thin || cells[j].material != t.material) continue;
+      if (int(j) == thin || cells[j].material != t.material || cells[j].label < 0) continue;
       std::vector<Poly> both(t.loops.begin(), t.loops.end());
       both.insert(both.end(), cells[j].loops.begin(), cells[j].loops.end());
       const double share = (pt + perim(cells[j].loops) - perim(union_loops(both))) / 2;
@@ -787,40 +804,58 @@ std::vector<Cell> merge_thin(std::vector<Cell> cells, double hmin_q) {
 // Trapezoids of a region (loops, region on the left) in the horizontal slabs between its vertex heights.
 // Region edges are horizontal, vertical or at 45 degrees, so all corners are exact.
 std::vector<Poly> slab_trapezoids(const std::vector<std::vector<Pt>>& loops) {
+  // slabs between all vertex heights, then trapezoids of consecutive slabs with the same left and right
+  // wall edges are merged: the result is bounded only where one of its own walls ends, so it does not
+  // depend on vertices elsewhere in the region (local)
   std::vector<i64> ys;
   for (auto& L : loops) for (auto& v : L) ys.push_back(v.y);
   std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-  std::vector<Poly> out;
+  struct Tr { i64 ya, yb, xla, xra, xlb, xrb; };
+  std::map<std::pair<std::pair<int, int>, std::pair<int, int>>, Tr> open;   // (left wall, right wall) -> trapezoid
+  std::vector<Tr> done;
   for (size_t k = 0; k + 1 < ys.size(); ++k) {
     const i64 ya = ys[k], yb = ys[k + 1];
-    struct X { i128 xm4; i64 xa, xb; int dir; };
+    struct X { i128 xm2; i64 xa, xb; int dir; std::pair<int, int> id; };
     std::vector<X> xs;
-    for (auto& L : loops)
+    for (size_t li = 0; li < loops.size(); ++li) {
+      const auto& L = loops[li];
       for (size_t i = 0; i < L.size(); ++i) {
         const Pt a = L[i], b = L[(i + 1) % L.size()];
         if (std::min(a.y, b.y) > ya || std::max(a.y, b.y) < yb || a.y == b.y) continue;
-        // x on this edge at height y: exact (slope 0, inf or +-1 in these regions)
         auto xat = [&](i64 y) { return a.x + i64(i128(b.x - a.x) * (y - a.y) / (b.y - a.y)); };
-        X e{0, xat(ya), xat(yb), b.y > a.y ? 1 : -1};
-        e.xm4 = i128(e.xa) + e.xb;   // 2 x at mid height
+        X e{0, xat(ya), xat(yb), b.y > a.y ? 1 : -1, {int(li), int(i)}};
+        e.xm2 = i128(e.xa) + e.xb;
         xs.push_back(e);
       }
-    std::sort(xs.begin(), xs.end(), [](const X& u, const X& v) { return u.xm4 < v.xm4; });
+    }
+    std::sort(xs.begin(), xs.end(), [](const X& u, const X& v) { return u.xm2 < v.xm2; });
+    std::map<std::pair<std::pair<int, int>, std::pair<int, int>>, Tr> next;
     // pair crossings by winding: left to right, a downward edge enters the region, an upward edge leaves it
-    int w = 0; const X* open = nullptr;
+    int w = 0; const X* lw = nullptr;
     for (auto& e : xs) {
       const int w0 = w; w += -e.dir;
-      if (w0 == 0 && w != 0) open = &e;
-      else if (w0 != 0 && w == 0 && open) {
-        Poly t{{open->xa, ya}, {e.xa, ya}, {e.xb, yb}, {open->xb, yb}};
-        Poly u;
-        for (auto& v : t) if (u.empty() || !(u.back() == v)) u.push_back(v);
-        while (u.size() > 1 && u.front() == u.back()) u.pop_back();
-        if (u.size() >= 3) out.push_back(u);
-        open = nullptr;
+      if (w0 == 0 && w != 0) lw = &e;
+      else if (w0 != 0 && w == 0 && lw) {
+        auto key = std::make_pair(lw->id, e.id);
+        auto it = open.find(key);
+        if (it != open.end() && it->second.yb == ya) { Tr t = it->second; t.yb = yb; t.xlb = lw->xb; t.xrb = e.xb; next[key] = t; open.erase(it); }
+        else next[key] = Tr{ya, yb, lw->xa, e.xa, lw->xb, e.xb};
+        lw = nullptr;
       }
     }
+    for (auto& [key, t] : open) done.push_back(t);
+    open = std::move(next);
   }
+  for (auto& [key, t] : open) done.push_back(t);
+  std::vector<Poly> out;
+  for (auto& t : done) {
+    Poly q{{t.xla, t.ya}, {t.xra, t.ya}, {t.xrb, t.yb}, {t.xlb, t.yb}};
+    Poly u;
+    for (auto& v : q) if (u.empty() || !(u.back() == v)) u.push_back(v);
+    while (u.size() > 1 && u.front() == u.back()) u.pop_back();
+    if (u.size() >= 3) out.push_back(u);
+  }
+  std::sort(out.begin(), out.end(), [](const Poly& x, const Poly& y) { return loop_less(x, y); });
   return out;
 }
 std::vector<std::vector<Pt>> swap_xy(const std::vector<std::vector<Pt>>& loops) {   // mirror in x = y, keep orientation
@@ -828,12 +863,12 @@ std::vector<std::vector<Pt>> swap_xy(const std::vector<std::vector<Pt>>& loops) 
   for (auto& L : loops) { std::vector<Pt> M; for (auto it = L.rbegin(); it != L.rend(); ++it) M.push_back({it->y, it->x}); o.push_back(M); }
   return o;
 }
-// Move every thin strip of a cell (a slab trapezoid narrower than hmin/2 across and longer than wide) to
-// the neighbouring cell of the same material that shares the longest border with it; horizontal slabs
+// Move every thin strip of a cell (a local trapezoid narrower than 1.5 hmin across and longer than wide) to
+// the neighbouring facing cell (never the rest cell) of the same material that shares the longest border; horizontal slabs
 // catch strips running up/down, a second pass in x = y mirrored coordinates catches strips running sideways.
-std::vector<Cell> move_strips(std::vector<Cell> cells, double hmin_q) {
+std::vector<Cell> move_strips(std::vector<Cell> cells, double hmin_q, std::vector<std::vector<Pt>> outer) {
   for (int pass = 0; pass < 2; ++pass) {
-    if (pass == 1) for (auto& c : cells) c.loops = swap_xy(c.loops);
+    if (pass == 1) { for (auto& c : cells) c.loops = swap_xy(c.loops); outer = swap_xy(outer); }
     std::vector<std::vector<Poly>> keep(cells.size()), add(cells.size());
     std::vector<std::vector<Poly>> traps(cells.size());
     for (size_t i = 0; i < cells.size(); ++i) traps[i] = slab_trapezoids(cells[i].loops);
@@ -851,11 +886,15 @@ std::vector<Cell> move_strips(std::vector<Cell> cells, double hmin_q) {
           xr2 = *std::max_element(lo.begin(), lo.end()) + *std::max_element(hi.begin(), hi.end());
         }
         const double wmid = double(xr2 - xl2) / 2.0;
-        if (!(wmid < 0.5 * hmin_q && double(h) > wmid)) { keep[i].push_back(t); continue; }
+        // strips touching the territory's outer border stay: moving them would change the corners on a
+        // border the neighbour splits too, and the neighbour may not see all the cells involved
+        if (!(wmid < 1.5 * hmin_q && double(h) > wmid) || loops_touch({t}, outer)) { keep[i].push_back(t); continue; }
         int best = -1; double bshare = 0;
         const double pt = perim({t});
         for (size_t j = 0; j < cells.size(); ++j) {
-          if (j == i || cells[j].material != cells[i].material) continue;
+          // never into the rest cell (-1): it can be long and its mesh is not local, so a strip moved
+          // there would lose the locality of the cell it came from
+          if (j == i || cells[j].material != cells[i].material || cells[j].label < 0) continue;
           const BBox bj = bbox_of(cells[j].loops[0]);
           if (bj.x0 > b.x1 || b.x0 > bj.x1 || bj.y0 > b.y1 || b.y0 > bj.y1) continue;
           std::vector<Poly> both{t};
@@ -877,7 +916,7 @@ std::vector<Cell> move_strips(std::vector<Cell> cells, double hmin_q) {
     std::vector<Cell> nx;
     for (auto& c : cells) if (!c.loops.empty()) nx.push_back(std::move(c));
     cells = std::move(nx);
-    if (pass == 1) for (auto& c : cells) c.loops = swap_xy(c.loops);
+    if (pass == 1) { for (auto& c : cells) c.loops = swap_xy(c.loops); outer = swap_xy(outer); }
     for (auto& c : cells) { for (auto& L : c.loops) canonical_loop(L); std::sort(c.loops.begin(), c.loops.end(), loop_less); }
   }
   return cells;
@@ -911,7 +950,8 @@ std::vector<Cell> cells_of(const std::vector<TRect>& R, const std::vector<TRect>
     for (auto& x : LQ) faced.push_back(std::move(x));
   }
   emit(-1, split_by(TP, faced, false, inexact));   // no other polygon within F
-  out = merge_thin(split_components(move_strips(out, hmin_q)), hmin_q);
+  const auto outer = union_loops(TP);
+  out = merge_thin(split_components(move_strips(out, hmin_q, outer)), hmin_q, outer);
   std::sort(out.begin(), out.end(), [](const Cell& a, const Cell& b) {
     if (loop_less(a.loops[0], b.loops[0])) return true;
     if (loop_less(b.loops[0], a.loops[0])) return false;
@@ -1226,6 +1266,37 @@ struct Mesher {
     }
   }
 
+  // Lawson edge flips to the Delaunay triangulation of the cell (boundary edges kept): exact in-circle
+  // test in integers, flip only when strictly inside, edges taken in a fixed order.
+  void delaunay_flip() {
+    auto incircle = [](const Pt& a, const Pt& b, const Pt& c, const Pt& d) {   // > 0: d inside circle abc (abc CCW)
+      const i128 adx = a.x - d.x, ady = a.y - d.y, bdx = b.x - d.x, bdy = b.y - d.y, cdx = c.x - d.x, cdy = c.y - d.y;
+      const i128 ad = adx * adx + ady * ady, bd = bdx * bdx + bdy * bdy, cd = cdx * cdx + cdy * cdy;
+      return adx * (bdy * cd - bd * cdy) - ady * (bdx * cd - bd * cdx) + ad * (bdx * cdy - bdy * cdx);
+    };
+    for (int pass = 0; pass < 100; ++pass) {
+      std::map<std::pair<int, int>, std::pair<int, int>> E;   // undirected edge -> (tri, local index of edge start)
+      bool flipped = false;
+      std::vector<uint8_t> touched(tris.size(), 0);
+      for (size_t t = 0; t < tris.size(); ++t)
+        for (int k = 0; k < 3; ++k) {
+          const int u = tris[t][k], v = tris[t][(k + 1) % 3];
+          auto key = std::make_pair(std::min(u, v), std::max(u, v));
+          auto it = E.find(key);
+          if (it == E.end()) { E[key] = {int(t), k}; continue; }
+          const int t2 = it->second.first, k2 = it->second.second;
+          if (touched[t] || touched[size_t(t2)]) continue;
+          const int a = tris[t][(k + 2) % 3], b = tris[size_t(t2)][(k2 + 2) % 3];   // apexes opposite u-v
+          if (incircle(nodes[u], nodes[v], nodes[a], nodes[b]) <= 0) continue;
+          // flip u-v to a-b: triangles (a, u, b) and (b, v, a) stay CCW
+          if (orient(nodes[a], nodes[u], nodes[b]) <= 0 || orient(nodes[b], nodes[v], nodes[a]) <= 0) continue;
+          tris[t] = {a, u, b}; tris[size_t(t2)] = {b, v, a};
+          touched[t] = touched[size_t(t2)] = 1;
+          flipped = true;
+        }
+      if (!flipped) return;
+    }
+  }
   void smooth() {
     const size_t N = nodes.size();
     std::vector<std::vector<int>> nb(N), nt(N);
@@ -1336,16 +1407,33 @@ Mesh make_mesh(const Context& c, const Params& p) {
     // exact L-inf distance at the midpoint (equal for both sides of a shared border); the exact point
     // (u*(n-k) + v*k)/n rounded to the grid, halves to even, is the same node from either end and in every
     // frame (frames differ by D4 symmetries and translations by whole dbu = q units)
-    auto split_fixed = [&](const Pt& u, const Pt& v) {
-      i64 m2 = M2(u.x + v.x, u.y + v.y);
-      double hb = std::min(p.hmax * q, p.hmin * q + p.grade * (double(m2) / 2.0));
-      i64 hbi = std::max<i64>(1, std::llround(hb));
-      i128 len2_ = i128(v.x - u.x) * (v.x - u.x) + i128(v.y - u.y) * (v.y - u.y);
-      i64 n = 1;
-      while (i128(n) * n * hbi * hbi < len2_) ++n;
+    // L-inf distance (exact) from the point (X/K, Y/K) to the nearest material of any polygon, mesh units
+    auto dist_all = [&](i64 X, i64 Y, i64 K) {
+      i64 best = INT64_MAX;
+      for (auto& r : TR) {
+        i64 gx = std::max<i64>({K * r.x0 - X, 0, X - K * r.x1}), gy = std::max<i64>({K * r.y0 - Y, 0, Y - K * r.y1});
+        best = std::min(best, std::max(gx, gy));
+      }
+      return double(best) / double(K);
+    };
+    auto split_fixed = [&](Pt u, Pt v) {
+      // canonical split: walk from the smaller end, n = round(integral of ds / h) with h = hmin + grade * d
+      // (d = exact L-inf distance to the nearest polygon, sampled at 16 midpoints), so the border follows the
+      // same size field as the cell interiors and both sides of a shared border compute the same n
+      const bool flip = v < u;
+      if (flip) std::swap(u, v);
+      const i64 K = 16;
+      double inv = 0;
+      for (i64 k = 0; k < K; ++k) {
+        const i64 X = u.x * (2 * K - 2 * k - 1) + v.x * (2 * k + 1), Y = u.y * (2 * K - 2 * k - 1) + v.y * (2 * k + 1);
+        inv += 1.0 / std::min(p.hmax * q, p.hmin * q + p.grade * dist_all(X, Y, 2 * K));
+      }
+      const double len = std::sqrt(double(v.x - u.x) * double(v.x - u.x) + double(v.y - u.y) * double(v.y - u.y));
+      const i64 n = std::max<i64>(1, std::llround(len * inv / double(K)));
       std::vector<Pt> pts;
       for (i64 k2 = 1; k2 < n; ++k2)
         pts.push_back({rdiv_even(i128(u.x) * (n - k2) + i128(v.x) * k2, n), rdiv_even(i128(u.y) * (n - k2) + i128(v.y) * k2, n)});
+      if (flip) std::reverse(pts.begin(), pts.end());
       return pts;
     };
     const i64 marg = i64(std::ceil((p.hmax - p.hmin) / p.grade)) * q + q;   // size-field reach
@@ -1397,7 +1485,9 @@ Mesh make_mesh(const Context& c, const Params& p) {
           }
         }
       C.run();
+      C.delaunay_flip();
       C.smooth();
+      C.delaunay_flip();
       M.steps += C.steps;
       std::vector<int> map(C.nodes.size());
       for (size_t i = 0; i < C.nodes.size(); ++i) {
