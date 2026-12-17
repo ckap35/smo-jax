@@ -352,7 +352,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
 ## Documents
 
 - [OPC engine foundations guide](docs/OPC-engine-foundations-guide.pdf)
-  (PDF, 201 pages): design notes for an OPC engine built on this work,
+  (PDF, 204 pages): design notes for an OPC engine built on this work,
   covering the layout database and quadkey spatial index (with the first
   GDS viewer, v0.1), context hashing
   for pattern reuse, parallel solving, mask discretization on meshes,
@@ -368,7 +368,7 @@ described by Guo et al.; their Hopkins/TCC acceleration is not used here:
   electromagnetics, and a first measured physics-aware learned model
   apply (PyTorch unrolled solver on the BEM), also run on the FMM
   operator, and a matrix-free FFT rigorous EUV mask solver checked
-  against FMMAX.
+  against FMMAX, and a measured test of truncating the BEM matrix.
 
 ## OPC engine (work in progress)
 
